@@ -1,6 +1,6 @@
 # Rehearse a rollback locally
 
-**Status:** Procedure and script; a run of the revised script is pending. The 2026-11-23 run (evidence in docs/worklog/blog-0046.6.md) predates the fixture claim and the table fingerprints.
+**Status:** Procedure and script; the recorded run passed on 2026-11-26 at revision `e4065fd`, with 30 tables fingerprinted (evidence in docs/worklog/blog-0046.6.md)
 
 **Updated:** 2026-11-26
 

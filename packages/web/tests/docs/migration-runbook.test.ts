@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { copyFile, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -8,8 +9,10 @@ import { describe, expect, it } from 'vitest'
 import { readContentMigrations } from '../../src/server/database/migrations'
 
 const webRoot = fileURLToPath(new URL('../..', import.meta.url))
+const repositoryRoot = path.join(webRoot, '../..')
 const migrationDirectory = path.join(webRoot, 'migrations')
-const runbookPath = path.join(webRoot, '../../docs/deployment/runbooks/migration-rollback.md')
+const runbookDirectory = path.join(repositoryRoot, 'docs/deployment/runbooks')
+const runbookPath = path.join(runbookDirectory, 'migration-rollback.md')
 const decisions = ['Roll back', 'Forward-repair', 'Restore'] as const
 
 interface MigrationInventory {
@@ -89,6 +92,262 @@ function syntheticRunbook(ids: readonly string[]): string {
 
 function pairedFiles(ids: readonly string[]): string[] {
   return ids.flatMap((id) => [`${id}.sql`, `${id}.down.sql`])
+}
+
+interface CodeBlock {
+  /** The document's file name, for messages. */
+  readonly file: string
+  /** The 1-based line of the opening fence. */
+  readonly line: number
+  /** The fence's info string, such as `sh`. */
+  readonly language: string
+  /** The block's lines, without the indentation of the opening fence. */
+  readonly lines: readonly string[]
+}
+
+/** The fenced code blocks of a Markdown document, including blocks indented under list items. */
+function codeBlocks(file: string, markdown: string): CodeBlock[] {
+  const lines = markdown.split('\n')
+  const blocks: CodeBlock[] = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const opening = /^( *)(`{3,}|~{3,})\s*([^\s`]*)/.exec(lines[index] ?? '')
+    if (!opening) continue
+    const [, indent = '', fence = '', language = ''] = opening
+    const closing = new RegExp(`^ *${fence.charAt(0)}{${fence.length},}\\s*$`)
+    const content: string[] = []
+    let end = index + 1
+    for (; end < lines.length && !closing.test(lines[end] ?? ''); end += 1) {
+      const text = lines[end] ?? ''
+      content.push(text.startsWith(indent) ? text.slice(indent.length) : text.trimStart())
+    }
+    blocks.push({ file, line: index + 1, language, lines: content })
+    index = end
+  }
+  return blocks
+}
+
+/**
+ * Who reads a line of a shell block: the operator's shell, bash reading a heredoc (`bash <<'EOF'`),
+ * or another program reading a heredoc as data, such as SQL for psql.
+ */
+type ShellReader = 'shell' | 'bash' | 'data'
+
+interface ShellLine {
+  readonly line: number
+  readonly text: string
+  readonly reader: ShellReader
+  /** The text with every quoted character blanked, so patterns see only shell syntax. */
+  readonly bare: string
+  /** The text with only single-quoted characters blanked: what the shell still expands. */
+  readonly expanded: string
+  /** A `!` outside single quotes that interactive bash and zsh take for a history expansion. */
+  readonly historyExpansion: boolean
+}
+
+interface Heredoc {
+  readonly delimiter: string
+  readonly reader: ShellReader
+}
+
+/**
+ * Scans one line of shell, carrying the open quote, if any, over to the next line. `bare` and
+ * `expanded` keep the line's length, so that an offset in them is an offset in the line.
+ */
+function scanShell(text: string, state: { quote: string }) {
+  let bare = ''
+  let expanded = ''
+  let historyExpansion = false
+  let opened: Heredoc | undefined
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text.charAt(index)
+    const next = text.charAt(index + 1)
+    if (state.quote === "'") {
+      if (char === "'") state.quote = ''
+      bare += ' '
+      expanded += ' '
+      continue
+    }
+    // Bash and zsh leave a `!` alone before whitespace, `=` or the end of the line.
+    if (char === '!' && next !== '' && !/[\s=]/.test(next)) historyExpansion = true
+    if (char === '\\') {
+      bare += ' '.repeat(1 + next.length)
+      expanded += `${char}${next}`
+      index += 1
+      continue
+    }
+    if (state.quote === '"') {
+      if (char === '"') state.quote = ''
+      bare += ' '
+      expanded += char
+      continue
+    }
+    if (char === "'" || char === '"') {
+      state.quote = char
+      bare += ' '
+      expanded += char === '"' ? char : ' '
+      continue
+    }
+    if (char === '#' && /^\s?$/.test(text.charAt(index - 1))) {
+      bare += ' '.repeat(text.length - index)
+      expanded += ' '.repeat(text.length - index)
+      break
+    }
+    const start = /^<<-?\s*(['"]?)([A-Za-z_]\w*)\1/.exec(text.slice(index))
+    if (start && text.charAt(index - 1) !== '<' && text.charAt(index + 2) !== '<') {
+      const reader = /(?:^|[\s;&|(])bash\s/.test(bare) ? 'bash' : 'data'
+      opened = { delimiter: start[2] ?? '', reader }
+      bare += ' '.repeat(start[0].length)
+      expanded += ' '.repeat(start[0].length)
+      index += start[0].length - 1
+      continue
+    }
+    bare += char
+    expanded += char
+  }
+  return { bare, expanded, historyExpansion, opened }
+}
+
+/**
+ * Reads a shell block line by line. The operator's shell reads every line outside a heredoc. A
+ * heredoc body is read by bash when the heredoc feeds `bash`, and is data otherwise.
+ */
+function shellLines(block: CodeBlock): ShellLine[] {
+  const result: ShellLine[] = []
+  const outer = { quote: '' }
+  // The open heredocs, innermost last, each with the quote state of the bash that reads it.
+  const heredocs: Array<Heredoc & { readonly state: { quote: string } }> = []
+  block.lines.forEach((text, offset) => {
+    const line = block.line + offset + 1
+    const heredoc = heredocs[heredocs.length - 1]
+    if (heredoc && (text.trim() === heredoc.delimiter || heredoc.reader === 'data')) {
+      if (text.trim() === heredoc.delimiter) heredocs.pop()
+      result.push({ line, text, reader: 'data', bare: '', expanded: '', historyExpansion: false })
+      return
+    }
+    const reader: ShellReader = heredoc ? 'bash' : 'shell'
+    const scanned = scanShell(text, heredoc?.state ?? outer)
+    result.push({
+      line,
+      text,
+      reader,
+      bare: scanned.bare,
+      expanded: scanned.expanded,
+      // Bash reading a heredoc is not interactive, so it expands no history.
+      historyExpansion: reader === 'shell' && scanned.historyExpansion,
+    })
+    if (scanned.opened) heredocs.push({ ...scanned.opened, state: { quote: '' } })
+  })
+  return result
+}
+
+/** Shell features that POSIX sh lacks; /bin/sh on Debian and Ubuntu is dash, which refuses them. */
+const bashOnly: ReadonlyArray<
+  readonly [keyof Pick<ShellLine, 'bare' | 'expanded'>, RegExp, string]
+> = [
+  ['bare', /\bpipefail\b/, 'pipefail'],
+  ['bare', /\[\[/, '[['],
+  ['bare', /(?:^|[\s;&|(])[A-Za-z_]\w*=\(/, 'an array'],
+  ['bare', /\b(?:mapfile|readarray)\b|\b(?:declare|local|typeset)\s+-\w*[aA]/, 'an array'],
+  ['expanded', /\$\{[A-Za-z_]\w*\[/, 'an array'],
+  ['bare', /<<</, 'a here-string'],
+  ['bare', /[<>]\(/, 'process substitution'],
+]
+
+/** Parameters that zsh reserves: `path` is tied to PATH, and `status` is read-only. */
+const zshReserved = ['argv', 'cdpath', 'fpath', 'manpath', 'path', 'pipestatus', 'status']
+const zshReservedUse = new RegExp(
+  `(?:^|[\\s;&|(])(?:for\\s+(${zshReserved.join('|')})\\s+in\\b|(${zshReserved.join('|')})=)`,
+)
+
+interface ShellCommand {
+  readonly line: number
+  readonly text: string
+  readonly bare: string
+}
+
+/** Joins the lines that a trailing backslash continues, for the shell and for bash heredocs. */
+function shellCommands(lines: readonly ShellLine[]): ShellCommand[] {
+  const commands: ShellCommand[] = []
+  let current: ShellCommand | undefined
+  let reader: ShellReader | undefined
+  for (const entry of lines) {
+    if (current && entry.reader !== reader) {
+      commands.push(current)
+      current = undefined
+    }
+    reader = entry.reader
+    if (entry.reader === 'data') continue
+    current = current
+      ? { ...current, text: `${current.text} ${entry.text}`, bare: `${current.bare} ${entry.bare}` }
+      : { line: entry.line, text: entry.text, bare: entry.bare }
+    if (!entry.text.trimEnd().endsWith('\\')) {
+      commands.push(current)
+      current = undefined
+    }
+  }
+  if (current) commands.push(current)
+  return commands
+}
+
+/**
+ * Each way a runbook's pasted shell blocks fail in the operator's shell; empty when none do.
+ * The operator may paste into sh, bash or zsh, so a block must work in all three, or run its
+ * bash-only lines under bash. `exists` says whether a repository-relative file exists.
+ */
+function shellProblems(blocks: readonly CodeBlock[], exists: (file: string) => boolean): string[] {
+  const problems: string[] = []
+  for (const block of blocks.filter(({ language }) => ['sh', 'shell', 'bash'].includes(language))) {
+    const lines = shellLines(block)
+    for (const entry of lines.filter(({ reader }) => reader === 'shell')) {
+      const where = `${block.file}:${entry.line}`
+      const runsBash = /(?:^|[\s;&|(])bash\s/.test(entry.bare)
+      if (block.language !== 'bash' && !runsBash) {
+        const features = new Set(
+          bashOnly
+            .filter(([field, pattern]) => pattern.test(entry[field]))
+            .map(([, , name]) => name),
+        )
+        for (const feature of features) problems.push(`${where} uses ${feature} outside bash`)
+      }
+      if (entry.historyExpansion) {
+        problems.push(`${where} has a ! that interactive bash and zsh expand as history`)
+      }
+      const reserved = zshReservedUse.exec(entry.bare)
+      if (reserved) {
+        problems.push(`${where} names a variable ${reserved[1] ?? reserved[2]}, which zsh reserves`)
+      }
+    }
+    for (const command of shellCommands(lines)) {
+      const psql = /(?:^|[\s;&|(])psql(?=\s|$)/.exec(command.bare)
+      if (!psql) continue
+      // Only psql's own arguments count: from the psql word to the next pipe or command list.
+      const bare = command.bare.slice(psql.index).split(/[|;&]/, 1)[0] ?? ''
+      const text = command.text.slice(psql.index, psql.index + bare.length)
+      const where = `${block.file}:${command.line}`
+      const runsScript = /--file[=\s]|(?:^|\s)-f\s|--single-transaction|(?:^|\s)-1(?:\s|$)/.test(
+        bare,
+      )
+      if (runsScript && !/ON_ERROR_STOP=(?:1|on)\b/.test(bare)) {
+        problems.push(`${where} runs psql on a script without ON_ERROR_STOP=1`)
+      }
+      for (const [, file = ''] of text.matchAll(/--file=([^\s'"$<>|;&]+)(?=\s|$)/g)) {
+        if (!/^[/-]/.test(file) && !exists(file)) {
+          problems.push(`${where} passes psql a missing file: ${file}`)
+        }
+      }
+    }
+  }
+  return problems
+}
+
+async function runbookBlocks(): Promise<CodeBlock[]> {
+  const files = (await readdir(runbookDirectory)).filter((file) => file.endsWith('.md')).sort()
+  const documents = await Promise.all(
+    files.map(async (file) =>
+      codeBlocks(file, await readFile(path.join(runbookDirectory, file), 'utf8')),
+    ),
+  )
+  return documents.flat()
 }
 
 describe('migration rollback runbook', () => {
@@ -175,5 +434,116 @@ describe('migration rollback runbook', () => {
       '0001_first must link its own "### 0001_first" section',
       'Runbook entries must follow migration order',
     ])
+  })
+})
+
+describe('runbook shell blocks', () => {
+  it('run under sh, bash and zsh, and stop psql scripts at the first error', async () => {
+    const blocks = await runbookBlocks()
+    // Guard against an empty or wrong scan root.
+    expect(new Set(blocks.map(({ file }) => file))).toEqual(
+      new Set([
+        'deployment.md',
+        'migration-rollback.md',
+        'provider-exit.md',
+        'rollback-rehearsal.md',
+      ]),
+    )
+    expect(shellProblems(blocks, (file) => existsSync(path.join(repositoryRoot, file)))).toEqual([])
+  })
+
+  it('reports bash-only features outside bash and accepts them under bash', () => {
+    const document = [
+      '```sh',
+      '(',
+      '  set -euo pipefail',
+      '  [[ -s missing.sha256 ]] && names=(one two)',
+      '  echo "${names[0]}"',
+      '  cat <<< here',
+      '  diff <(sort expected) <(sort copied)',
+      ')',
+      '```',
+      '',
+      '1. The same features under bash:',
+      '',
+      '   ```sh',
+      "   bash -euo pipefail <<'EOF'",
+      '   set -o pipefail',
+      '   [[ -s missing.sha256 ]] && names=(one two)',
+      '   EOF',
+      '   ```',
+      '',
+      '```bash',
+      'set -o pipefail',
+      '```',
+    ].join('\n')
+    expect(shellProblems(codeBlocks('synthetic.md', document), () => true)).toEqual([
+      'synthetic.md:3 uses pipefail outside bash',
+      'synthetic.md:4 uses [[ outside bash',
+      'synthetic.md:4 uses an array outside bash',
+      'synthetic.md:5 uses an array outside bash',
+      'synthetic.md:6 uses a here-string outside bash',
+      'synthetic.md:7 uses process substitution outside bash',
+    ])
+  })
+
+  it('reports a ! that interactive bash and zsh expand as history', () => {
+    const document = [
+      '```sh',
+      `psql --command="SELECT 1 WHERE name !~ '^pg_'"`,
+      `psql --command="SELECT 1 WHERE name != 'pg'"`,
+      "psql --command='SELECT 1 WHERE name !~ x'",
+      'test ! -s missing.sha256',
+      'echo "done!"',
+      "psql --variable=ON_ERROR_STOP=1 --file=- <<'SQL'",
+      "SELECT 1 WHERE name !~ '^pg_';",
+      'SQL',
+      '```',
+    ].join('\n')
+    expect(shellProblems(codeBlocks('synthetic.md', document), () => true)).toEqual([
+      'synthetic.md:2 has a ! that interactive bash and zsh expand as history',
+      'synthetic.md:6 has a ! that interactive bash and zsh expand as history',
+    ])
+  })
+
+  it('reports a variable named after a parameter that zsh reserves', () => {
+    const document = [
+      '```sh',
+      'for path in / /feed.xml; do curl --silent "$host$path"; done',
+      'status=$(curl --silent --output /dev/null --write-out "%{http_code}" "$host")',
+      'for route in / /feed.xml; do curl --silent "$host$route"; done',
+      '```',
+    ].join('\n')
+    expect(shellProblems(codeBlocks('synthetic.md', document), () => true)).toEqual([
+      'synthetic.md:2 names a variable path, which zsh reserves',
+      'synthetic.md:3 names a variable status, which zsh reserves',
+    ])
+  })
+
+  it('reports psql scripts without ON_ERROR_STOP and missing files', () => {
+    const present = 'docs/deployment/runbooks/write-fence/check.sql'
+    const document = [
+      '```sh',
+      'psql --no-psqlrc --file=docs/deployment/runbooks/write-fence/missing.sql',
+      'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --single-transaction \\',
+      `  --file=${present}`,
+      'psql --no-psqlrc --command="SELECT 1"',
+      'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --file="$exit_dir/magazine-old-fence.sql"',
+      'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --file=packages/web/migrations/<id>.down.sql',
+      // The --file here is docker compose's, not psql's.
+      'docker compose --file packages/web/tests/content/docker-compose.yml exec postgres \\',
+      '  psql --command="SELECT 1" | sort',
+      "bash -euo pipefail <<'EOF'",
+      'psql --no-psqlrc --single-transaction --file=/absolute/private/exit/unfence.sql',
+      'EOF',
+      '```',
+    ].join('\n')
+    expect(shellProblems(codeBlocks('synthetic.md', document), (file) => file === present)).toEqual(
+      [
+        'synthetic.md:2 runs psql on a script without ON_ERROR_STOP=1',
+        'synthetic.md:2 passes psql a missing file: docs/deployment/runbooks/write-fence/missing.sql',
+        'synthetic.md:11 runs psql on a script without ON_ERROR_STOP=1',
+      ],
+    )
   })
 })

@@ -103,7 +103,7 @@ node --input-type=module \
 ```sh
 psql --no-psqlrc --command='\conninfo'
 psql --no-psqlrc --tuples-only --no-align \
-  --command="SELECT count(*) FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'"
+  --command="SELECT count(*) FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace WHERE n.nspname <> 'information_schema' AND NOT starts_with(n.nspname, 'pg_')"
 ```
 
 **Pass:** `\conninfo` names the host, port and database of the `Target:` line, and the count is `0`: no table, view, sequence or index exists outside the system schemas. Record "empty database, no backup", continue with step 4, and take the first backup after the apply. Any other count means the database holds data that no migration ledger accounts for: stop.
@@ -199,8 +199,8 @@ The second command is for the container only. On Node or a managed host, check t
 Then request the reader and distribution routes. Replace `<published-slug>` with a story that is published now and `<previous-slug>` with a slug that story used before, if it has one:
 
 ```sh
-for path in / /stories/<published-slug> /feed.xml /sitemap.xml /sitemaps/1.xml /robots.txt; do
-  curl --silent --show-error --output /dev/null --write-out "%{http_code} %{content_type} $path\n" "$host$path"
+for route in / /stories/<published-slug> /feed.xml /sitemap.xml /sitemaps/1.xml /robots.txt; do
+  curl --silent --show-error --output /dev/null --write-out "%{http_code} %{content_type} $route\n" "$host$route"
 done
 curl --silent --show-error --output /dev/null --write-out '%{http_code} %{redirect_url}\n' \
   "$host/stories/<previous-slug>"
