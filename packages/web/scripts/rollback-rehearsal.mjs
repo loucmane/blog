@@ -27,11 +27,14 @@ const revisionPattern = /^[0-9a-f]{40}$/
 const revisionLabel = 'org.opencontainers.image.revision'
 const refusingMigration = '0010_subscriber_privacy_events'
 const refusal = 'Cannot reverse subscriber privacy events while privacy history exists.'
+const notEmpty = 'The rehearsal fixture database is not empty.'
 const storyPath = '/stories/the-long-table-a-field-guide-to-the-north-house-kitchen'
 const canonicalOrigin = 'https://rollback-rehearsal.example'
 const bucket = 'magazine-rollback-rehearsal'
 const databaseUser = 'task42'
 const databaseName = 'magazine'
+// The PostgreSQL fixture port that Compose publishes on this host's loopback.
+const loopbackPostgres = '127.0.0.1:25442'
 // Synthetic credentials from tests/content/docker-compose.yml.
 const fixturePassword = ['task42', 'local', 'password'].join('-')
 const fixtureCredentials = {
@@ -86,7 +89,33 @@ try {
 }
 `
 
-const publicTables = "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"
+/**
+ * Claims the fixture database for one run, in one transaction under an advisory lock. It refuses
+ * any object in a schema other than the system ones, any extension but plpgsql, a large object, an
+ * event trigger or an earlier claim, and then records this run's claim as the database comment.
+ */
+function fixtureClaim(claim) {
+  const userSchema = "n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'"
+  return `SELECT pg_advisory_xact_lock(hashtext('${project}'));
+DO $claim$
+BEGIN
+  IF EXISTS (SELECT FROM pg_namespace AS n WHERE n.nspname <> 'public' AND ${userSchema})
+    OR EXISTS (SELECT FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace WHERE ${userSchema})
+    OR EXISTS (SELECT FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace WHERE ${userSchema})
+    OR EXISTS (SELECT FROM pg_type AS t JOIN pg_namespace AS n ON n.oid = t.typnamespace WHERE ${userSchema})
+    OR EXISTS (SELECT FROM pg_extension WHERE extname <> 'plpgsql')
+    OR EXISTS (SELECT FROM pg_largeobject_metadata)
+    OR EXISTS (SELECT FROM pg_event_trigger)
+    OR shobj_description((SELECT oid FROM pg_database WHERE datname = current_database()), 'pg_database') IS NOT NULL
+  THEN
+    RAISE EXCEPTION '${notEmpty}';
+  END IF;
+  EXECUTE format('COMMENT ON DATABASE %I IS %L', current_database(), '${claim}');
+END
+$claim$;
+`
+}
+
 const rowCounts = `SELECT json_build_object(
   'articles', (SELECT count(*) FROM articles),
   'article_revisions', (SELECT count(*) FROM article_revisions),
@@ -96,6 +125,8 @@ const rowCounts = `SELECT json_build_object(
   'subscription_events', (SELECT count(*) FROM subscription_events),
   'content_schema_migrations', (SELECT count(*) FROM content_schema_migrations)
 )`
+const ledgerRows =
+  "SELECT coalesce(json_agg(m ORDER BY m.id), '[]')::text FROM content_schema_migrations AS m"
 const subscriberEmail = ['rehearsal-subscriber', 'example.test'].join('@')
 const subscriberHistory = `INSERT INTO subscribers (id, email_canonical, status, created_at, updated_at, confirmed_at)
 VALUES ('rehearsal-subscriber', '${subscriberEmail}', 'confirmed', now(), now(), now());
@@ -143,6 +174,31 @@ export function composePostgresTool(docker = dockerCommand) {
     })
     if (result.status !== 0) throw new RehearsalError('A PostgreSQL tool failed in Compose.')
     return result.stdout
+  }
+}
+
+/**
+ * The fixture database as the backup reaches it, through the loopback port. Table fingerprints are
+ * the restore drill's: each table's row count and the SHA-256 of its rows.
+ */
+async function loopbackDatabase(url) {
+  const hooks = registerApplicationModules()
+  try {
+    const { captureTables, drillPool } =
+      await import('../src/server/operations/restore-drill-postgres.ts')
+    const pool = drillPool(url)
+    return {
+      async claim() {
+        const { rows } = await pool.query(
+          "SELECT shobj_description(oid, 'pg_database') AS claim FROM pg_database WHERE datname = current_database()",
+        )
+        return rows[0]?.claim ?? null
+      },
+      tables: () => captureTables(pool),
+      close: () => pool.end(),
+    }
+  } finally {
+    hooks.deregister()
   }
 }
 
@@ -229,6 +285,22 @@ function expectRows(actual, expected) {
   if (changed.length > 0) throw new RehearsalError(`Row counts changed: ${changed.join(', ')}.`)
 }
 
+/**
+ * Fails on any table whose row count or row fingerprint differs, so an in-place update is caught
+ * as well as a lost row. With allowEmpty, a table found on one side only passes if it is empty: a
+ * down file may drop a table its migration created, but not the rows in it.
+ */
+function expectSameTables(before, after, { allowEmpty = false } = {}) {
+  const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .sort()
+    .filter((table) => {
+      const [was, is] = [before[table], after[table]]
+      if (was && is) return was.count !== is.count || was.sha256 !== is.sha256
+      return !allowEmpty || (was ?? is).count !== 0
+    })
+  if (changed.length > 0) throw new RehearsalError(`Table contents changed: ${changed.join(', ')}.`)
+}
+
 /** A down file with its own BEGIN or COMMIT must not be wrapped in a second transaction. */
 function downFileArguments(sql) {
   return /^\s*(?:BEGIN|COMMIT)\s*;/im.test(sql)
@@ -296,6 +368,7 @@ export async function runRollbackRehearsal({
   current,
   previous,
   docker = dockerCommand,
+  database = loopbackDatabase,
   fetcher = fetch,
   seed = runLabSeed,
   backup = encryptedBackup,
@@ -308,9 +381,11 @@ export async function runRollbackRehearsal({
     throw new RehearsalError(usage)
   }
   const id = randomUUID()
+  const claim = `${project} ${id}`
   const containers = []
   const startedAt = now().toISOString()
   let stage = 'Inspect the release images'
+  let loopback
   let failure
   let evidence
 
@@ -371,6 +446,14 @@ export async function runRollbackRehearsal({
     }
     return rows
   }
+  const ledger = () => query(ledgerRows, 'Reading the migration ledger')
+  const tables = async () => {
+    try {
+      return await loopback.tables()
+    } catch {
+      throw new RehearsalError('Fingerprinting the fixture tables failed.')
+    }
+  }
   const inspectImage = ({ image, revision }) => {
     const result = docker(['image', 'inspect', '--format', '{{json .}}', image])
     if (result.status !== 0) throw new RehearsalError(`Build or load ${image} first.`)
@@ -417,9 +500,27 @@ export async function runRollbackRehearsal({
     if (label.status !== 0 || label.stdout.trim() !== project) {
       throw new RehearsalError(`Start the ${project} Compose services first.`)
     }
-    if (query(publicTables, 'Checking for an empty database') !== '0') {
+
+    stage = 'Claim the fixture database'
+    const claimed = psql(['--single-transaction', '--file=-'], fixtureClaim(claim))
+    if (claimed.status === 3 && String(claimed.stderr).includes(notEmpty)) {
       throw new RehearsalError(`Start from an empty database: remove ${project} with --volumes.`)
     }
+    if (claimed.status !== 0) throw new RehearsalError('Claiming the fixture database failed.')
+    // The backup and the fingerprints connect through the loopback port; prove it is this fixture.
+    let reached
+    try {
+      loopback = await database(databaseUrl(loopbackPostgres))
+      reached = await loopback.claim()
+    } catch {
+      reached = undefined
+    }
+    if (reached !== claim) {
+      throw new RehearsalError(
+        `${loopbackPostgres} does not reach the ${project} PostgreSQL service. Use the local Docker daemon and free the port.`,
+      )
+    }
+    log('PASS claimed an empty fixture database, and the loopback port reaches it')
 
     stage = 'Apply every migration with the current image'
     const migrations = migrate('dry-run', currentImage, false).pending
@@ -479,7 +580,7 @@ export async function runRollbackRehearsal({
 
     stage = 'Take and verify an encrypted backup'
     const backupSet = await backup({
-      databaseUrl: databaseUrl('127.0.0.1:25442'),
+      databaseUrl: databaseUrl(loopbackPostgres),
       objects: hostObjects,
       tools: composePostgresTool(docker),
     })
@@ -489,6 +590,7 @@ export async function runRollbackRehearsal({
     log(`PASS ${backupSet.name} created and verified with ${backupSet.originals} originals`)
 
     stage = `Roll back ${latest} with its down file`
+    const beforeRollback = await tables()
     const latestDown = readDownFile(currentImage, latest)
     const rollback = psql(downFileArguments(latestDown), latestDown)
     if (rollback.status !== 0) {
@@ -496,7 +598,12 @@ export async function runRollbackRehearsal({
     }
     expectPending(migrate('verify-down', currentImage, false), [latest])
     expectRows(counts(), { ...before, content_schema_migrations: migrations.length - 1 })
-    log(`PASS rolled back ${latest}; the dry run lists it as pending and no other rows changed`)
+    const afterRollback = await tables()
+    expectSameTables(beforeRollback, afterRollback, { allowEmpty: true })
+    const kept = Object.keys(beforeRollback).filter((table) => Object.hasOwn(afterRollback, table))
+    log(
+      `PASS rolled back ${latest}; the dry run lists it as pending, and ${kept.length} tables keep their row counts and SHA-256 fingerprints`,
+    )
 
     stage = `Re-apply ${latest}`
     const reapplied = migrate('reapply', currentImage, true)
@@ -505,10 +612,15 @@ export async function runRollbackRehearsal({
     }
     expectPending(migrate('verify-reapply', currentImage, false), [])
     expectRows(counts(), before)
-    log(`PASS re-applied ${latest}; the dry run reports none pending`)
+    expectSameTables(beforeRollback, await tables())
+    log(
+      `PASS re-applied ${latest}; the dry run reports none pending, and all ${Object.keys(beforeRollback).length} table fingerprints match those before the rollback`,
+    )
 
     stage = `Show the ${refusingMigration} down refusing`
     execute(privacyEvent, 'Planting a privacy event')
+    const beforeRefusal = await tables()
+    const ledgerBeforeRefusal = ledger()
     const refusingDown =
       latest === refusingMigration ? latestDown : readDownFile(currentImage, refusingMigration)
     const refused = psql(downFileArguments(refusingDown), refusingDown)
@@ -520,7 +632,13 @@ export async function runRollbackRehearsal({
     }
     expectPending(migrate('verify-refusal', currentImage, false), [])
     expectRows(counts(), { ...before, subscription_events: before.subscription_events + 1 })
-    log(`PASS ${refusingMigration}.down.sql refused; the ledger and rows are unchanged`)
+    expectSameTables(beforeRefusal, await tables())
+    if (ledger() !== ledgerBeforeRefusal) {
+      throw new RehearsalError('The refused down file changed the migration ledger.')
+    }
+    log(
+      `PASS ${refusingMigration}.down.sql refused; the migration ledger and all ${Object.keys(beforeRefusal).length} table fingerprints are unchanged`,
+    )
 
     stage = 'Redeploy the previous release'
     if (!remove(currentRelease.name)) throw new RehearsalError('The current release did not stop.')
@@ -554,6 +672,7 @@ export async function runRollbackRehearsal({
       },
       backup: backupSet,
       rows: before,
+      fingerprintedTables: Object.keys(beforeRollback).length,
     }
   } catch (error) {
     const reason =
@@ -562,6 +681,11 @@ export async function runRollbackRehearsal({
         : 'Unexpected error; check this step on the Docker host.'
     failure = `${stage}: ${reason}`
   } finally {
+    try {
+      await loopback?.close()
+    } catch {
+      // Only idle connections to the disposable fixture remain; the process exit drops them.
+    }
     for (const name of containers.reverse()) {
       let removed
       try {

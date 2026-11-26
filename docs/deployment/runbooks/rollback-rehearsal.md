@@ -1,20 +1,23 @@
 # Rehearse a rollback locally
 
-**Status:** Procedure and script; first recorded run passed on 2026-11-23 (evidence in docs/worklog/blog-0046.6.md)
+**Status:** Procedure and script; a run of the revised script is pending. The 2026-11-23 run (evidence in docs/worklog/blog-0046.6.md) predates the fixture claim and the table fingerprints.
 
-**Updated:** 2026-11-23
+**Updated:** 2026-11-26
 
 This rehearses the rollback paths of the [deployment runbook](deployment.md) on the disposable Compose fixtures, with synthetic data only. One command, `packages/web/scripts/rollback-rehearsal.mjs`, runs every step against a fresh `blog-rollback-rehearsal` Compose project and stops at the first failure:
 
-| Step                                                                              | What it proves                                                                               | Runbook                                                            |
-| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| Apply every migration with the current image, then dry-run to zero pending        | The reviewed migrations apply cleanly from empty                                             | [Deployment step 4](deployment.md#4-apply-the-reviewed-migrations) |
-| Start the current image, seed North House and plant a confirmed subscriber        | There is real content, media and consent history to protect                                  | [Container guide](../container.md#run-the-local-portability-smoke) |
-| Create and verify an encrypted backup set                                         | The safety net exists before any down file runs                                              | [Backup runbook](../backup-restore.md#run-the-independent-backup)  |
-| Roll back the latest migration with its down file, then dry-run                   | The down file reverses its migration and its ledger row, and no other row changes            | [Migration rollback](migration-rollback.md#run-a-down-file)        |
-| Re-apply it, then dry-run to zero pending                                         | The reviewed SQL applies again with an unchanged checksum                                    | [Migration rollback](migration-rollback.md#run-a-down-file)        |
-| Plant a subscriber export event and run `0010_subscriber_privacy_events.down.sql` | A refusing down refuses, and the ledger and rows stay unchanged                              | [0010 entry](migration-rollback.md#0010_subscriber_privacy_events) |
-| Replace the current release with the previous image                               | The previous release serves the seeded stories, feed and owner sign-in on the current schema | [Deployment rollback](deployment.md#roll-back)                     |
+| Step                                                                              | What it proves                                                                                                         | Runbook                                                            |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Claim the fixture database and reach it through the loopback port                 | No schema holds any object, no other run owns it, and the backup reaches this same database                            | [Requirements](#requirements)                                      |
+| Apply every migration with the current image, then dry-run to zero pending        | The reviewed migrations apply cleanly from empty                                                                       | [Deployment step 4](deployment.md#4-apply-the-reviewed-migrations) |
+| Start the current image, seed North House and plant a confirmed subscriber        | There is real content, media and consent history to protect                                                            | [Container guide](../container.md#run-the-local-portability-smoke) |
+| Create and verify an encrypted backup set                                         | The safety net exists before any down file runs                                                                        | [Backup runbook](../backup-restore.md#run-the-independent-backup)  |
+| Roll back the latest migration with its down file, then dry-run                   | The down file reverses its migration and its ledger row, and every other table keeps its fingerprint                   | [Migration rollback](migration-rollback.md#run-a-down-file)        |
+| Re-apply it, then dry-run to zero pending                                         | The reviewed SQL applies again with an unchanged checksum, and every table matches its fingerprint before the rollback | [Migration rollback](migration-rollback.md#run-a-down-file)        |
+| Plant a subscriber export event and run `0010_subscriber_privacy_events.down.sql` | A refusing down refuses, and the ledger and every table fingerprint stay unchanged                                     | [0010 entry](migration-rollback.md#0010_subscriber_privacy_events) |
+| Replace the current release with the previous image                               | The previous release serves the seeded stories, feed and owner sign-in on the current schema                           | [Deployment rollback](deployment.md#roll-back)                     |
+
+A table's fingerprint is its row count and the SHA-256 of its rows, computed the way the [restore drill](../backup-restore.md#repeatable-local-drill) computes them. Comparing fingerprints catches a down file that changes rows in place as well as one that loses them. A down file may drop a table that its own migration created, but only an empty one.
 
 In this tree the latest migration is `0010_subscriber_privacy_events`, so the same down file runs twice: once with no privacy history (it applies), and once with it (it refuses). When a newer migration lands, the script rolls that one back and still uses 0010 for the refusal. The script learns the migration list and reads each down file from the current image, so it rehearses the release artifact itself.
 
@@ -22,9 +25,12 @@ The script passes configuration to containers through the environment, never in 
 
 ## Requirements
 
-- A Docker host with BuildKit and Compose v2, and the reviewed checkout after `corepack pnpm install --frozen-lockfile` under Node 24.18.0. The script loads the backup module and the seed client from the checkout.
+- A Docker host with BuildKit and Compose v2, and the reviewed checkout after `corepack pnpm install --frozen-lockfile` under Node 24.18.0. The script loads the backup module, the drill's table fingerprints and the seed client from the checkout.
+- The Docker CLI talks to the local daemon, the one that publishes the fixture ports on this host's loopback. The script connects to PostgreSQL through `127.0.0.1:25442` for the backup and the fingerprints. It runs everything else through the Compose service.
 - Free loopback ports 25442 and 27042 for the PostgreSQL and S3 fixtures. Content integration and the container smoke use the same ports, so run each of them separately.
 - No production or shared services. Every endpoint is a local fixture.
+
+The script claims the fixture database before it changes anything. In one transaction, under an advisory lock, it checks the database's catalogs. No schema other than the system ones may hold a table, view, sequence, index, function or type. No extension other than `plpgsql`, no large object, no event trigger and no earlier claim may exist. Then it records its run in the database comment. It reads that comment back through `127.0.0.1:25442`. That proves the loopback port reaches the same database that Compose runs: a Docker context or `DOCKER_HOST` that points at another daemon makes it stop. A second rehearsal against the same fixture finds the claim and stops too.
 
 ## Run it
 
@@ -50,7 +56,7 @@ git worktree remove "$previous_tree/checkout"
 rmdir "$previous_tree"
 ```
 
-Start empty fixtures. The first command removes any earlier rehearsal volumes; the script refuses a database that already has tables:
+Start empty fixtures. The first command removes any earlier rehearsal volumes; the script refuses a database that holds anything or that another run claimed:
 
 ```sh
 docker compose --file packages/web/tests/content/docker-compose.yml \
@@ -66,16 +72,17 @@ node packages/web/scripts/rollback-rehearsal.mjs \
   "magazine:$current" "$current" "magazine:$previous" "$previous"
 ```
 
-Expected output. The first recorded run (2026-11-23) took 12 seconds after the image builds. The counts come from the North House seed. The JSON summary is the evidence record; it contains no credentials or content:
+Expected output. The counts come from the North House seed, and the 30 tables are every table that migrations 0001 to 0010 create. The JSON summary is the evidence record; it contains no credentials or content:
 
 ```text
 PASS both images carry their source revision labels
+PASS claimed an empty fixture database, and the loopback port reaches it
 PASS applied 10 migrations; the dry run reports none pending
 PASS current release serves seeded stories (12 articles, 13 originals, 1 subscriber)
 PASS backup-<id> created and verified with 13 originals
-PASS rolled back 0010_subscriber_privacy_events; the dry run lists it as pending and no other rows changed
-PASS re-applied 0010_subscriber_privacy_events; the dry run reports none pending
-PASS 0010_subscriber_privacy_events.down.sql refused; the ledger and rows are unchanged
+PASS rolled back 0010_subscriber_privacy_events; the dry run lists it as pending, and 30 tables keep their row counts and SHA-256 fingerprints
+PASS re-applied 0010_subscriber_privacy_events; the dry run reports none pending, and all 30 table fingerprints match those before the rollback
+PASS 0010_subscriber_privacy_events.down.sql refused; the migration ledger and all 30 table fingerprints are unchanged
 PASS previous release serves the seeded stories, feed and owner sign-in on the current schema
 PASS rollback rehearsal
 {
@@ -100,7 +107,8 @@ PASS rollback rehearsal
     "subscriber_consents": 1,
     "subscription_events": 1,
     "content_schema_migrations": 10
-  }
+  },
+  "fingerprintedTables": 30
 }
 ```
 
@@ -121,17 +129,28 @@ docker compose --file packages/web/tests/content/docker-compose.yml \
   psql --username=task42 --dbname=magazine --command='SELECT id FROM content_schema_migrations ORDER BY id'
 ```
 
-- **`Start from an empty database`:** remove the project with `down --volumes` and start it again.
+- **`Start from an empty database`:** the fixture database holds an object in some schema, or another run has claimed it. Remove the project with `down --volumes` and start it again.
+- **`does not reach the blog-rollback-rehearsal PostgreSQL service`:** the Docker CLI talks to another daemon, through a Docker context or `DOCKER_HOST`, or another PostgreSQL holds port 25442 on this host. Use the local daemon and free the port.
 - **`is not labelled with revision`:** rebuild that image with the matching `REVISION`.
-- **A rollback step reports pending migrations or changed row counts:** the down file does not reverse exactly its own migration. Fix the down file in a reviewed change, and treat the migration's runbook row as unverified until the rehearsal passes.
-- **`ran although privacy history exists`:** the refusal is broken. Do not deploy, because production privacy history depends on it.
+- **A rollback step reports pending migrations, changed row counts or `Table contents changed`:** the down file does not reverse exactly its own migration. `Table contents changed` names each table whose rows differ even when the counts match. Tables outside the drill's fixed list of names appear as SHA-256 labels. Fix the down file in a reviewed change, and treat the migration's runbook row as unverified until the rehearsal passes.
+- **`ran although privacy history exists`, or the refusal step reports changed tables or `changed the migration ledger`:** the refusal is broken. Do not deploy, because production privacy history depends on it.
 - **The previous release step:** the previous release is outside the compatibility window of a migration it predates. Record that in the migration's runbook row and do not roll back to that release.
 
 Keep the failure output with the evidence. A later pass does not erase it.
 
 ## Run the down files by hand
 
-To watch the down file without the script, use the same fixture after `up`. With no privacy events, the 0010 down file applies:
+To watch the 0010 down file without the script, use a fresh fixture, as in [Run it](#run-it). Apply the migrations first: the down file needs the tables they create. Export `DATABASE_URL` so that `docker run --env DATABASE_URL` passes it on without putting it in an argument. The fixture password is in `packages/web/tests/content/docker-compose.yml`:
+
+```sh
+export DATABASE_URL='postgresql://task42:<fixture password>@postgres/magazine'
+docker run --rm --read-only --network blog-rollback-rehearsal_default --env DATABASE_URL \
+  "magazine:$current" node scripts/migrate.mjs --apply --environment production
+```
+
+**Expected:** `Applied: 10; already applied: 0.` and `Migration apply complete.`
+
+With no privacy events, the 0010 down file applies:
 
 ```sh
 docker compose --file packages/web/tests/content/docker-compose.yml \
@@ -154,7 +173,29 @@ COMMIT
 psql exit 0
 ```
 
-With an `exported` or `erased` subscription event present, the same command refuses and changes nothing:
+Apply it again, then plant a synthetic subscriber with a consent, a confirmation and an export event. These are the rows the script plants:
+
+```sh
+docker run --rm --read-only --network blog-rollback-rehearsal_default --env DATABASE_URL \
+  "magazine:$current" node scripts/migrate.mjs --apply --environment production
+docker compose --file packages/web/tests/content/docker-compose.yml \
+  --project-name blog-rollback-rehearsal exec -T postgres \
+  psql --no-psqlrc --variable=ON_ERROR_STOP=1 --single-transaction \
+  --username=task42 --dbname=magazine --file=- <<'SQL'
+INSERT INTO subscribers (id, email_canonical, status, created_at, updated_at, confirmed_at)
+VALUES ('rehearsal-subscriber', 'rehearsal-subscriber@example.test', 'confirmed', now(), now(), now());
+INSERT INTO subscriber_consents (id, subscriber_id, consent_text_version, source, granted_at)
+VALUES ('rehearsal-consent', 'rehearsal-subscriber', 'v1', 'rehearsal', now());
+INSERT INTO subscription_events (id, subscriber_id, type, consent_id, created_at)
+VALUES ('rehearsal-confirmed', 'rehearsal-subscriber', 'confirmed', 'rehearsal-consent', now());
+INSERT INTO subscription_events (id, subscriber_id, type, consent_id, created_at)
+VALUES ('rehearsal-exported', 'rehearsal-subscriber', 'exported', NULL, now());
+SQL
+```
+
+**Expected:** `Applied: 1; already applied: 9.`, then `INSERT 0 1` four times.
+
+Run the same down-file command as before. With an `exported` or `erased` subscription event present, it refuses and changes nothing:
 
 ```text
 BEGIN
@@ -164,12 +205,7 @@ CONTEXT:  PL/pgSQL function inline_code_block line 4 at RAISE
 psql exit 3
 ```
 
-Down files without their own `BEGIN` need `--single-transaction`, as in the [migration rollback runbook](migration-rollback.md#run-a-down-file). Reapply with the migration command from the current image on the fixture network. Set `DATABASE_URL` to `postgresql://task42:<fixture password>@postgres/magazine` in the shell first, using the password from `packages/web/tests/content/docker-compose.yml`:
-
-```sh
-docker run --rm --read-only --network blog-rollback-rehearsal_default --env DATABASE_URL \
-  "magazine:$current" node scripts/migrate.mjs --apply --environment production
-```
+Down files without their own `BEGIN` need `--single-transaction`, as in the [migration rollback runbook](migration-rollback.md#run-a-down-file). Remove the fixture with `down --volumes` when you are done.
 
 ## Record the evidence
 

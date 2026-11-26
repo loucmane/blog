@@ -9,8 +9,11 @@ const previousId = `sha256:${'d'.repeat(64)}`
 const project = 'blog-rollback-rehearsal'
 const story = '/stories/the-long-table-a-field-guide-to-the-north-house-kitchen'
 const refusing = '0010_subscriber_privacy_events'
+const later = '9999_synthetic_later'
 const refusal = 'Cannot reverse subscriber privacy events while privacy history exists.'
+const notEmpty = 'The rehearsal fixture database is not empty.'
 const fixturePassword = ['task42', 'local', 'password'].join('-')
+const loopbackUrl = `postgresql://task42:${fixturePassword}@127.0.0.1:25442/magazine`
 
 function migrationOutput(pending, apply, skipped) {
   return [
@@ -30,15 +33,28 @@ function ownDown(id) {
     : `DROP TABLE IF EXISTS synthetic_later;\nDELETE FROM content_schema_migrations WHERE id = '${id}';\n`
 }
 
+/**
+ * A fake Docker host and fixture database. The catalog holds `objects` (schema-qualified names)
+ * and an optional earlier claim; each table's fingerprint changes with its row count and with
+ * every `UPDATE` of it, as a real row fingerprint would. `migrationTables` lists the tables a
+ * migration owns while it is applied.
+ */
 function fixture({
   migrations = ['0009_distribution_telemetry', refusing],
   downs = {},
-  tablesBefore = 0,
+  objects = [],
+  claimedBefore = null,
+  migrationTables = {},
+  reachesFixture = true,
   refuses = true,
 } = {}) {
   const state = {
+    claim: claimedBefore,
+    objects,
     ledger: [],
+    ledgerStamp: 0,
     privacy: false,
+    contents: {},
     rows: {
       articles: 0,
       article_revisions: 0,
@@ -82,11 +98,20 @@ function fixture({
   }
   const runPsql = (args, input) => {
     const sql = args.find((arg) => arg.startsWith('--command='))?.slice('--command='.length)
-    if (sql?.includes('pg_tables')) return ok(`${state.ledger.length ? 30 : tablesBefore}\n`)
     if (sql?.includes('json_build_object')) {
       return ok(
         `${JSON.stringify({ ...state.rows, content_schema_migrations: state.ledger.length })}\n`,
       )
+    }
+    if (sql?.includes('json_agg')) {
+      return ok(`${JSON.stringify({ ledger: state.ledger, stamp: state.ledgerStamp })}\n`)
+    }
+    if (input?.includes('COMMENT ON DATABASE')) {
+      if (state.objects.length > 0 || state.claim !== null || state.ledger.length > 0) {
+        return { status: 3, stdout: '', stderr: `psql:<stdin>:16: ERROR:  ${notEmpty}\n` }
+      }
+      state.claim = /current_database\(\), '([^']+)'\);/.exec(input)?.[1] ?? null
+      return ok()
     }
     if (input?.includes('INSERT INTO subscribers')) {
       state.rows.subscribers += 1
@@ -97,6 +122,11 @@ function fixture({
       state.privacy = true
     }
     if (input?.includes('DELETE FROM subscribers')) state.rows.subscribers -= 1
+    // A statement that a down file committed before it refused stays committed.
+    for (const [, table] of input?.matchAll(/^UPDATE (\w+)/gm) ?? []) {
+      if (table === 'content_schema_migrations') state.ledgerStamp += 1
+      else state.contents[table] = (state.contents[table] ?? 0) + 1
+    }
     const id = /DELETE FROM content_schema_migrations WHERE id = '([^']+)'/.exec(input ?? '')?.[1]
     if (id) {
       if (refuses && id === refusing && state.privacy) {
@@ -118,6 +148,24 @@ function fixture({
     if (args[0] === 'compose' && args.includes('psql')) return runPsql(args, options.input)
     throw new Error(`unexpected docker call: ${args.slice(0, 2).join(' ')}`)
   })
+  const fingerprints = () => {
+    const counts = { ...state.rows }
+    for (const [migration, owned] of Object.entries(migrationTables)) {
+      if (state.ledger.includes(migration)) Object.assign(counts, owned)
+    }
+    return Object.fromEntries(
+      Object.entries(counts).map(([table, count]) => [
+        table,
+        { count, sha256: `${table}:${count}:${state.contents[table] ?? 0}` },
+      ]),
+    )
+  }
+  const loopback = {
+    claim: vi.fn(async () => (reachesFixture ? state.claim : null)),
+    tables: vi.fn(async () => fingerprints()),
+    close: vi.fn(async () => {}),
+  }
+  const database = vi.fn(async () => loopback)
   const routes = new Map([
     ['/api/health', () => Response.json({ status: 'ok', checks: { database: { status: 'up' } } })],
     [
@@ -165,10 +213,12 @@ function fixture({
   return {
     state,
     routes,
+    loopback,
     options: {
       current,
       previous,
       docker,
+      database,
       fetcher,
       backup,
       readyForMs: 0,
@@ -179,6 +229,8 @@ function fixture({
 }
 
 const calls = (docker) => docker.mock.calls.map(([args, options = {}]) => ({ args, options }))
+const claimRuns = (docker) =>
+  calls(docker).filter(({ options }) => options.input?.includes('COMMENT ON DATABASE'))
 const downRuns = (docker) =>
   calls(docker).filter(({ options }) =>
     options.input?.includes('DELETE FROM content_schema_migrations'),
@@ -201,7 +253,7 @@ function expectEveryContainerRemoved(docker) {
 
 describe('local rollback rehearsal', () => {
   it('rolls back, re-applies, shows the refusal and redeploys the previous image', async () => {
-    const { options, state } = fixture()
+    const { options, state, loopback } = fixture()
     const evidence = await runRollbackRehearsal(options)
 
     expect(evidence).toMatchObject({
@@ -212,6 +264,7 @@ describe('local rollback rehearsal', () => {
       migrations: { applied: 2, rolledBack: refusing, reapplied: refusing, refused: refusing },
       backup: { name: 'backup-synthetic', originals: 9 },
       rows: { articles: 8, media_assets: 9, subscribers: 1, subscription_events: 1 },
+      fingerprintedTables: 6,
     })
     expect(migrationRuns(options.docker)).toEqual([
       'dry run',
@@ -233,6 +286,21 @@ describe('local rollback rehearsal', () => {
     expect(state.ledger).toEqual(['0009_distribution_telemetry', refusing])
     expect(state.rows.subscription_events).toBe(2)
 
+    // The fixture is claimed in one transaction, and the loopback port reaches the claimed database.
+    const [claimRun] = claimRuns(options.docker)
+    expect(claimRun.args.slice(-2)).toEqual(['--single-transaction', '--file=-'])
+    expect(state.claim).toMatch(/^blog-rollback-rehearsal [0-9a-f-]{36}$/)
+    expect(options.database).toHaveBeenCalledWith(loopbackUrl)
+    expect(loopback.close).toHaveBeenCalledOnce()
+    expect(options.log.mock.calls.flat()).toEqual(
+      expect.arrayContaining([
+        'PASS claimed an empty fixture database, and the loopback port reaches it',
+        `PASS rolled back ${refusing}; the dry run lists it as pending, and 6 tables keep their row counts and SHA-256 fingerprints`,
+        `PASS re-applied ${refusing}; the dry run reports none pending, and all 6 table fingerprints match those before the rollback`,
+        `PASS ${refusing}.down.sql refused; the migration ledger and all 6 table fingerprints are unchanged`,
+      ]),
+    )
+
     // The previous image starts only after the current release is removed.
     const order = calls(options.docker).map(({ args }) => args)
     const currentStop = order.findIndex(
@@ -247,7 +315,7 @@ describe('local rollback rehearsal', () => {
 
     // The backup reads the published loopback ports through the Compose pg_dump.
     expect(options.backup).toHaveBeenCalledWith({
-      databaseUrl: `postgresql://task42:${fixturePassword}@127.0.0.1:25442/magazine`,
+      databaseUrl: loopbackUrl,
       objects: expect.objectContaining({ endpoint: 'http://127.0.0.1:27042' }),
       tools: expect.any(Function),
     })
@@ -273,8 +341,11 @@ describe('local rollback rehearsal', () => {
   })
 
   it('wraps a later down file without its own transaction and still shows the refusal', async () => {
-    const later = '9999_synthetic_later'
-    const { options } = fixture({ migrations: ['0009_distribution_telemetry', refusing, later] })
+    // The later migration owns an empty table; its down file may drop it.
+    const { options } = fixture({
+      migrations: ['0009_distribution_telemetry', refusing, later],
+      migrationTables: { [later]: { synthetic_later: 0 } },
+    })
     const evidence = await runRollbackRehearsal(options)
 
     expect(evidence.migrations).toEqual({
@@ -283,6 +354,10 @@ describe('local rollback rehearsal', () => {
       reapplied: later,
       refused: refusing,
     })
+    expect(evidence.fingerprintedTables).toBe(7)
+    expect(options.log).toHaveBeenCalledWith(
+      `PASS rolled back ${later}; the dry run lists it as pending, and 6 tables keep their row counts and SHA-256 fingerprints`,
+    )
     const [rollback, refused] = downRuns(options.docker)
     expect(rollback.args.slice(-2)).toEqual(['--single-transaction', '--file=-'])
     expect(rollback.options.input).toBe(ownDown(later))
@@ -301,6 +376,7 @@ describe('local rollback rehearsal', () => {
       await expect(runRollbackRehearsal({ ...options, ...releases })).rejects.toThrow(/^Usage:/)
     }
     expect(options.docker).not.toHaveBeenCalled()
+    expect(options.database).not.toHaveBeenCalled()
   })
 
   it('refuses an image labelled with another revision', async () => {
@@ -313,12 +389,43 @@ describe('local rollback rehearsal', () => {
     expect(calls(options.docker).map(({ args }) => args[0])).toEqual(['image', 'image'])
   })
 
-  it('requires an empty database before applying anything', async () => {
-    const { options } = fixture({ tablesBefore: 3 })
-    await expect(runRollbackRehearsal(options)).rejects.toThrow(
-      `Locate the disposable Compose services: Start from an empty database: remove ${project} with --volumes.`,
-    )
-    expect(migrationRuns(options.docker)).toEqual([])
+  it('refuses a fixture with objects in any schema, or one another run claimed', async () => {
+    for (const setup of [
+      { objects: ['archive.notes'] },
+      { objects: ['public.leftover'] },
+      { claimedBefore: `${project} 00000000-0000-4000-8000-000000000000` },
+    ]) {
+      const { options, state } = fixture(setup)
+      await expect(runRollbackRehearsal(options)).rejects.toThrow(
+        `Claim the fixture database: Start from an empty database: remove ${project} with --volumes.`,
+      )
+      expect(migrationRuns(options.docker)).toEqual([])
+      expect(options.database).not.toHaveBeenCalled()
+      expect(state.claim).toBe(setup.claimedBefore ?? null)
+    }
+    // The check runs in PostgreSQL across every schema but the system ones, not only public.
+    const { options } = fixture()
+    await runRollbackRehearsal(options)
+    const [{ options: run }] = claimRuns(options.docker)
+    for (const catalog of ['pg_namespace', 'pg_class', 'pg_proc', 'pg_type', 'pg_extension']) {
+      expect(run.input).toContain(`FROM ${catalog}`)
+    }
+    expect(run.input).toContain("n.nspname !~ '^pg_'")
+    expect(run.input).toContain('pg_advisory_xact_lock')
+    expect(run.input).not.toMatch(/schemaname = 'public'/)
+  })
+
+  it('stops when the loopback port does not reach the claimed fixture', async () => {
+    const message = `Claim the fixture database: 127.0.0.1:25442 does not reach the ${project} PostgreSQL service. Use the local Docker daemon and free the port.`
+    const elsewhere = fixture({ reachesFixture: false })
+    await expect(runRollbackRehearsal(elsewhere.options)).rejects.toThrow(message)
+    expect(migrationRuns(elsewhere.options.docker)).toEqual([])
+    expect(elsewhere.loopback.close).toHaveBeenCalledOnce()
+
+    const unreachable = fixture()
+    unreachable.options.database.mockRejectedValueOnce(new Error('connect ECONNREFUSED'))
+    await expect(runRollbackRehearsal(unreachable.options)).rejects.toThrow(message)
+    expect(migrationRuns(unreachable.options.docker)).toEqual([])
   })
 
   it('reports a privacy down file that runs despite privacy history and cleans up', async () => {
@@ -346,6 +453,50 @@ describe('local rollback rehearsal', () => {
     await expect(runRollbackRehearsal(options)).rejects.toThrow(
       `Roll back ${refusing} with its down file: Row counts changed: subscribers.`,
     )
+  })
+
+  it('reports an in-place change that keeps every row count', async () => {
+    const { options, state, loopback } = fixture({
+      downs: {
+        [refusing]: `BEGIN;\nUPDATE articles SET title = 'changed';\nDELETE FROM content_schema_migrations WHERE id = '${refusing}';\nCOMMIT;\n`,
+      },
+    })
+    await expect(runRollbackRehearsal(options)).rejects.toThrow(
+      `Roll back ${refusing} with its down file: Table contents changed: articles.`,
+    )
+    expect(state.rows.articles).toBe(8)
+    expect(loopback.close).toHaveBeenCalledOnce()
+    expectEveryContainerRemoved(options.docker)
+  })
+
+  it('reports a down file that drops a table with rows in it', async () => {
+    const { options } = fixture({
+      migrations: ['0009_distribution_telemetry', refusing, later],
+      migrationTables: { [later]: { synthetic_later: 2 } },
+    })
+    await expect(runRollbackRehearsal(options)).rejects.toThrow(
+      `Roll back ${later} with its down file: Table contents changed: synthetic_later.`,
+    )
+  })
+
+  it('reports a refused down file that still changed rows or the ledger', async () => {
+    const committedFirst = (statement) =>
+      `BEGIN;\n${statement};\nCOMMIT;\nBEGIN;\nDELETE FROM content_schema_migrations WHERE id = '${refusing}';\nCOMMIT;\n`
+    for (const [statement, reason] of [
+      ["UPDATE articles SET title = 'changed'", 'Table contents changed: articles.'],
+      [
+        'UPDATE content_schema_migrations SET applied_at = now()',
+        'The refused down file changed the migration ledger.',
+      ],
+    ]) {
+      const { options } = fixture({
+        migrations: ['0009_distribution_telemetry', refusing, later],
+        downs: { [refusing]: committedFirst(statement) },
+      })
+      await expect(runRollbackRehearsal(options)).rejects.toThrow(
+        `Show the ${refusing} down refusing: ${reason}`,
+      )
+    }
   })
 
   it('requires the verified backup to hold every original', async () => {
