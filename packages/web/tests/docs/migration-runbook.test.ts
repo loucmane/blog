@@ -1,5 +1,6 @@
+import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,6 +14,7 @@ const repositoryRoot = path.join(webRoot, '../..')
 const migrationDirectory = path.join(webRoot, 'migrations')
 const runbookDirectory = path.join(repositoryRoot, 'docs/deployment/runbooks')
 const runbookPath = path.join(runbookDirectory, 'migration-rollback.md')
+const inventoryScript = path.join(runbookDirectory, 'restore-inventory.sh')
 const decisions = ['Roll back', 'Forward-repair', 'Restore'] as const
 
 interface MigrationInventory {
@@ -424,12 +426,22 @@ function unfedInputs(
  * The operator may paste into sh, bash or zsh, so a block must work in all three, or run its
  * bash-only lines under bash. A placeholder must sit inside quotes, in the shell and in heredoc
  * scripts alike. In a heredoc that a shell reads as its script, every command that reads standard
- * input must have it redirected or fed. `exists` says whether a repository-relative file exists.
+ * input must have it redirected or fed. A script that a shell runs from a literal repository path,
+ * or a file that psql reads from one, must exist. `exists` says whether a repository-relative file
+ * exists.
  */
 function shellProblems(blocks: readonly CodeBlock[], exists: (file: string) => boolean): string[] {
   const problems: string[] = []
   for (const block of blocks.filter(({ language }) => ['sh', 'shell', 'bash'].includes(language))) {
     const lines = shellLines(block)
+    for (const command of shellCommands(lines)) {
+      const scripts = command.text.matchAll(/(?:^|[\s;&|(])(?:bash|sh)\s+([\w./-]+\.sh)(?=\s|$)/g)
+      for (const [, file = ''] of scripts) {
+        if (!file.startsWith('/') && !exists(file)) {
+          problems.push(`${block.file}:${command.line} runs a script that does not exist: ${file}`)
+        }
+      }
+    }
     for (const entry of lines.filter(({ reader }) => reader === 'shell')) {
       const where = `${block.file}:${entry.line}`
       const runsBash = /(?:^|[\s;&|(])bash\s/.test(entry.bare)
@@ -512,6 +524,78 @@ async function runbookBlocks(): Promise<CodeBlock[]> {
     ),
   )
   return documents.flat()
+}
+
+/** The lines that restore-inventory.sh's SQL prints for one database, in its format. */
+function inventoryLines(
+  database: string,
+  tables: Readonly<Record<string, readonly string[]>>,
+  erased: readonly string[] = [],
+): string[] {
+  return [
+    `database|${database}|16384|2026-11-27 13:00:00+00`,
+    ...Object.entries(tables).flatMap(([table, keys]) => [
+      `table|${table}`,
+      ...keys.map((key) => `row|${table}|["${key}"]`),
+    ]),
+    ...erased.map((key) => `erased|["${key}"]`),
+    'end',
+  ]
+}
+
+interface InventoryRun {
+  readonly status: number | null
+  readonly stdout: string
+  readonly stderr: string
+  /** The report.txt that the run left, or undefined when it left none. */
+  readonly report: string | undefined
+}
+
+/**
+ * Runs restore-inventory.sh with a stand-in for psql: a shell function that prints the inventory
+ * given for each libpq service, and fails as psql does for a service without one. The output
+ * directory starts with a stale report.txt, which a run must replace or remove.
+ */
+async function runInventory(
+  services: Readonly<Record<'magazine-old' | 'magazine-new', readonly string[] | undefined>>,
+): Promise<InventoryRun> {
+  const directory = await mkdtemp(path.join(tmpdir(), 'restore-inventory-'))
+  try {
+    for (const [service, lines] of Object.entries(services)) {
+      if (lines) await writeFile(path.join(directory, service), `${lines.join('\n')}\n`)
+    }
+    const output = path.join(directory, 'inventory')
+    await mkdir(output)
+    await writeFile(path.join(output, 'report.txt'), 'Inventory complete. Rows to account for: 0\n')
+    const standIn = [
+      'psql() {',
+      '  cat > /dev/null',
+      '  case "$1" in',
+      '    --dbname=service=magazine-old) file="$STAND_IN/magazine-old" ;;',
+      '    --dbname=service=magazine-new) file="$STAND_IN/magazine-new" ;;',
+      '    *) return 2 ;;',
+      '  esac',
+      '  [ -f "$file" ] || return 2',
+      '  cat "$file"',
+      '}',
+      'export -f psql',
+      'exec bash "$0" "$1"',
+    ].join('\n')
+    const result = spawnSync('bash', ['-c', standIn, inventoryScript, output], {
+      encoding: 'utf8',
+      env: { ...process.env, STAND_IN: directory },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const report = path.join(output, 'report.txt')
+    return {
+      status: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      report: existsSync(report) ? await readFile(report, 'utf8') : undefined,
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 }
 
 describe('migration rollback runbook', () => {
@@ -742,6 +826,20 @@ describe('runbook shell blocks', () => {
     )
   })
 
+  it('reports a script path that does not exist', () => {
+    const present = 'docs/deployment/runbooks/restore-inventory.sh'
+    const document = [
+      '```sh',
+      `bash ${present} "$private_dir/inventory"`,
+      'bash docs/deployment/runbooks/missing.sh "$private_dir/inventory"',
+      'bash /absolute/path/check.sh < /dev/null',
+      '```',
+    ].join('\n')
+    expect(shellProblems(codeBlocks('synthetic.md', document), (file) => file === present)).toEqual(
+      ['synthetic.md:3 runs a script that does not exist: docs/deployment/runbooks/missing.sh'],
+    )
+  })
+
   it('reports a command that takes the rest of a heredoc script as its input', () => {
     const document = [
       '```sh',
@@ -794,6 +892,147 @@ describe('runbook shell blocks', () => {
       `synthetic.md:21 runs docker compose exec through fixture, ${takes}`,
       `synthetic.md:27 runs docker compose exec through sql, ${takes}`,
       `synthetic.md:35 runs read, ${takes}`,
+    ])
+  })
+})
+
+describe('restore inventory', () => {
+  const escalate = 'escalate: see blog-0046.9'
+
+  it('has nothing to account for when both sides hold the same rows', async () => {
+    const tables = { articles: ['article-1'], subscribers: ['subscriber-1'] }
+    const run = await runInventory({
+      'magazine-old': inventoryLines('damaged', tables, ['subscriber-1']),
+      'magazine-new': inventoryLines('restored', tables, ['subscriber-1']),
+    })
+    expect(run.status).toBe(0)
+    expect(run.report).toBe('Inventory complete. Rows to account for: 0\n')
+    expect(run.stdout).toBe(run.report)
+  })
+
+  it('lists by key each row that only the frozen source has, and stops for none of them', async () => {
+    const run = await runInventory({
+      'magazine-old': inventoryLines('damaged', {
+        articles: ['article-1', 'article-2'],
+        article_revisions: ['revision-1', 'revision-2'],
+        subscribers: ['subscriber-1'],
+      }),
+      // A row that only the restored copy has was deleted after the snapshot; it is not listed.
+      'magazine-new': inventoryLines('restored', {
+        articles: ['article-0', 'article-1'],
+        article_revisions: ['revision-1'],
+        subscribers: ['subscriber-1'],
+      }),
+    })
+    expect(run.status).toBe(0)
+    expect(run.report).toBe(
+      [
+        'only in the frozen source: article_revisions ["revision-2"]',
+        'only in the frozen source: articles ["article-2"]',
+        'Inventory complete. Rows to account for: 2',
+        '',
+      ].join('\n'),
+    )
+  })
+
+  it('reports a table missing on either side, goes on with the others, and stops', async () => {
+    const run = await runInventory({
+      'magazine-old': inventoryLines('damaged', {
+        articles: ['article-1', 'article-2'],
+        retired_table: ['retired-1'],
+      }),
+      'magazine-new': inventoryLines('restored', {
+        article_authors: ['byline-1'],
+        articles: ['article-1'],
+      }),
+    })
+    expect(run.status).toBe(0)
+    expect(run.report).toBe(
+      [
+        'missing in the restored copy: retired_table',
+        'missing in the frozen source: article_authors',
+        'only in the frozen source: articles ["article-2"]',
+        `STOP: a table is missing on one side; ${escalate}`,
+        '',
+      ].join('\n'),
+    )
+  })
+
+  it('stops on a subscriber row in either direction, and on an erasure that differs', async () => {
+    const history = (events: readonly string[], tokens: readonly string[]) => ({
+      subscribers: ['subscriber-1'],
+      subscription_events: events,
+      subscription_tokens: tokens,
+    })
+    const added = await runInventory({
+      'magazine-old': inventoryLines('damaged', history(['event-1', 'event-2'], [])),
+      'magazine-new': inventoryLines('restored', history(['event-1'], [])),
+    })
+    expect(added.report).toBe(
+      [
+        'only in the frozen source: subscription_events ["event-2"]',
+        `STOP: the frozen source has subscriber rows that the restored copy lacks; ${escalate}`,
+        '',
+      ].join('\n'),
+    )
+    const removed = await runInventory({
+      'magazine-old': inventoryLines('damaged', history(['event-1'], [])),
+      'magazine-new': inventoryLines('restored', history(['event-1'], ['token-1'])),
+    })
+    expect(removed.report).toBe(
+      [
+        'only in the restored copy: subscription_tokens ["token-1"]',
+        `STOP: a privacy or erasure record differs between the two sides; ${escalate}`,
+        '',
+      ].join('\n'),
+    )
+    const erased = await runInventory({
+      'magazine-old': inventoryLines('damaged', history(['event-1'], []), ['subscriber-1']),
+      'magazine-new': inventoryLines('restored', history(['event-1'], [])),
+    })
+    expect(erased.report).toBe(
+      [
+        'erased only in the frozen source: subscribers ["subscriber-1"]',
+        `STOP: a privacy or erasure record differs between the two sides; ${escalate}`,
+        '',
+      ].join('\n'),
+    )
+  })
+
+  it('leaves no verdict when an inventory fails, stops short or names the same database', async () => {
+    const tables = { articles: ['article-1'] }
+    const failed = await runInventory({
+      'magazine-old': inventoryLines('damaged', tables),
+      'magazine-new': undefined,
+    })
+    expect(failed.status).toBe(2)
+    expect(failed.report).toBeUndefined()
+    const cut = await runInventory({
+      'magazine-old': inventoryLines('damaged', tables).slice(0, -1),
+      'magazine-new': inventoryLines('restored', tables),
+    })
+    expect([cut.status, cut.stderr, cut.report]).toEqual([
+      1,
+      'restore-inventory: the source inventory did not complete\n',
+      undefined,
+    ])
+    const same = await runInventory({
+      'magazine-old': inventoryLines('damaged', tables),
+      'magazine-new': inventoryLines('damaged', tables),
+    })
+    expect([same.status, same.stderr, same.report]).toEqual([
+      1,
+      'restore-inventory: magazine-old and magazine-new name the same database\n',
+      undefined,
+    ])
+    const empty = await runInventory({
+      'magazine-old': inventoryLines('damaged', tables),
+      'magazine-new': inventoryLines('restored', {}),
+    })
+    expect([empty.status, empty.stderr, empty.report]).toEqual([
+      1,
+      'restore-inventory: the restored copy has no tables\n',
+      undefined,
     ])
   })
 })

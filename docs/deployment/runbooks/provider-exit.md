@@ -137,7 +137,7 @@ Build the new deployment's environment from the central table. The operator re-p
 
 ## 4. Rehearse the move
 
-At least once before the real cutover, run steps 7 to 10 on a copy, without freezing the old provider. Copy the latest data with steps 7 to 9, and measure how long the database copy takes; that sets the freeze window. Run step 10 on the copy in full, with the new host closed to the public. Then rehearse the lockout on the new database: run items 5 to 7 of step 6 with `magazine-new`, the new application role and `magazine-new-app` in place of the old names, plus a pooled service when the new provider has a pooler. Record any provider or monitoring role that the check lists there, as in step 1. Give the role its login back as in the reopen at the end of step 6, and check that `magazine-new-app` connects again. Both procedures are then known to work on the new provider. Drop and recreate the new database so cutover starts empty.
+At least once before the real cutover, run steps 7 to 10 on a copy, without freezing the old provider. Copy the latest data with steps 7 to 9, and measure how long the database copy takes; that sets the freeze window. Run step 10 on the copy in full, with the new host closed to the public. Then rehearse the lockout on the new database: run items 5 to 7 of step 6 with `magazine-new`, the new application role and `magazine-new-app` in place of the old names, plus a pooled service when the new provider has a pooler. Record any provider or monitoring role that the check lists there, as in step 1. Undo the rehearsal's freeze record as in the reopen at the end of step 6, and check that `magazine-new-app` connects again. Both procedures are then known to work on the new provider. Drop and recreate the new database so cutover starts empty.
 
 Also rehearse the fallback: restore the latest verified independent backup set with the [local restore drill](../backup-restore.md#repeatable-local-drill), using the encrypted-set source. That proves the set is usable before you depend on it.
 
@@ -153,22 +153,15 @@ dig +noall +answer '<canonical-host>'
 
 ## 6. Freeze the old provider
 
-The freeze does not rest on revoked privileges. The site goes into maintenance, the application's role loses its login, and its sessions are ended. A check that every role can run shows that no session is left, and connection attempts with the application's own credentials show that every endpoint refuses them.
+The freeze does not rest on revoked privileges. The site goes into maintenance, the application's role loses its login, and its sessions are ended. A check that every role can run shows that no session is left, and connection attempts with the application's own credentials show that every endpoint refuses them. Every probe and check of the freeze reads only `pg_stat_activity`, `pg_roles` and the maintenance page, never an application table. It therefore also works on a database where a down file dropped tables, which the [whole-database restore](migration-rollback.md#restore-lost-rows) needs.
+
+Keep a **freeze record** in the exit record while you freeze: one line for each lockout action, in the order you take it. That is a `NOLOGIN` line for each role whose login you take away, and a line for each block that the provider sets, with what it covers and how it is lifted. The reopen at the end of this step undoes exactly these lines, newest first.
 
 1. Ask the owner to stop editing and to leave the workspace.
 2. Disable both schedulers on the old provider, and pause the scheduled independent backup: step 7 takes the final one. Scheduled stories that fall due during the freeze publish on the first worker run after the write-enable checkpoint. Pending outbox events stay in the database and move with it.
-3. Confirm on the database that no worker run is still working. A scheduler's client timeout does not prove it, because the server can keep working after the client gives up. A publication run holds a 30-second lease on each job it claims, and a drain run keeps its claimed event locked until it records the event's outcome:
-
-   ```sh
-   psql --dbname=service=magazine-old --no-psqlrc --tuples-only --no-align \
-     --command="SELECT (SELECT count(*) FROM publishing_jobs WHERE status = 'claimed' AND lease_until > now()) || ' ' || (SELECT count(*) FROM pg_locks WHERE relation = 'outbox_events'::regclass AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND mode = 'RowShareLock' AND pid <> pg_backend_pid())"
-   ```
-
-   **Pass:** it prints `0 0` each time you run it over two minutes, which is longer than a job lease or one event's 30-second handler timeout. A run that is cut short anyway loses nothing: its job or event stays due and runs again on the new provider, so an email can be sent twice at most.
-
-4. **Stop the site.** Put it into maintenance with what the platform provides; the application has no maintenance mode of its own. Stop the application, or scale it to zero, and serve a static maintenance page at the canonical name:
-   - **Container or Node:** stop the running release, with `docker stop "magazine-<running-revision>"` or through the service manager, and point the HTTPS proxy at a static maintenance page (proxy not chosen).
-   - **Managed host (not provisioned):** scale the application to zero or pause it, and serve a static page at the canonical name with the host's own features.
+3. **Close the site to the public.** Serve a static maintenance page at the canonical name, with what the platform provides; the application has no maintenance mode of its own. Keep the application running behind the page until item 4, so that a worker run still in progress can finish:
+   - **Container or Node:** point the HTTPS proxy at a static maintenance page (proxy not chosen).
+   - **Managed host (not provisioned):** serve a static page at the canonical name with the host's own features, for example a rule that answers every path with it.
 
    The page answers every path with `503 Service Unavailable`, a `Retry-After` header and `Cache-Control: no-store`, so that no cache keeps it after the freeze:
 
@@ -177,7 +170,18 @@ The freeze does not rest on revoked privileges. The site goes into maintenance, 
    curl --silent --output /dev/null --write-out '%{http_code}\n' "https://<canonical-host>/api/health"
    ```
 
-   **Pass:** both print `503`, and the body is the maintenance page, not the application's health report.
+   **Pass:** both print `503`, and the body is the maintenance page, not the application's health report. From now on no reader request and no subscription reaches the application.
+
+4. **Let worker runs finish, then stop the application.** A scheduler's client timeout does not prove that a run has stopped, because the server can keep working after the client gives up. A drain run keeps its claimed event locked, in one transaction, until it records the event's outcome. A publication run claims and publishes each job in short transactions, and holds a 30-second lease on each job it claims. Check on the database that no session of the application's role is in a transaction that has written or locked a row:
+
+   ```sh
+   psql --dbname=service=magazine-old --no-psqlrc --tuples-only --no-align \
+     --command="SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = '<application-role>' AND backend_xid IS NOT NULL"
+   ```
+
+   **Pass:** it prints `0` each time you run it over two minutes, which is longer than a job lease or one event's 30-second handler timeout. Only a run still in progress can show here, because the public reaches only the maintenance page and the schedulers are disabled. Between its claim and its completion, a publication run holds only its lease, which the check cannot see. But a run cannot complete a job after the lease has ended, so the two minutes cover that gap too. Every role can see the database, the role and the transaction ID of every session. PostgreSQL hides a session's state, query, times and backend type from a role without that role's privileges, so the check filters on none of those.
+
+   Then stop the application: stop the running release with `docker stop "magazine-<running-revision>"` or through the service manager, or scale the managed host's application to zero or pause it. A run that is cut short anyway loses nothing: its job or event stays due and runs again, so an email can be sent twice at most.
 
 5. **Lock the application's role out.** As the migration role, take the role's login away, then end every session it still has:
 
@@ -190,9 +194,11 @@ The freeze does not rest on revoked privileges. The site goes into maintenance, 
 
    `NOLOGIN` refuses the role's new connections, but sessions that are already open keep running, with any transaction in them. Ending a session rolls its open transaction back. `ALTER ROLE` needs superuser, or `CREATEROLE` with `ADMIN OPTION` on the application's role, which step 1 checked. Every role can see the process ID and the role of every session in `pg_stat_activity`, so the second command finds them all. Ending another role's sessions needs membership in that role or the privileges of `pg_signal_backend`.
 
-   **Pass:** the first command prints `ALTER ROLE`. The second prints one `t` for each session it ended, or nothing when none was open. An `f` means a session did not exit within 10 seconds: run the second command again.
+   **Pass:** the first command prints `ALTER ROLE`. The second prints one `t` for each session it ended, or nothing when none was open. An `f` means a session did not exit within 10 seconds: run the second command again. Add `NOLOGIN` with the application's role to the freeze record.
 
-   **Without those privileges, stop here.** `ALTER ROLE` then stops with `permission denied to alter role`, and `pg_terminate_backend` with `permission denied to terminate process`. Put nothing weaker in their place, such as a new password: the role would keep its login, and another way to authenticate could still let it in. Ask the provider for a block that the provider enforces and that does what both commands do. It refuses every new connection of the application's role at every endpoint, the pooled one included, and it ends the role's open sessions. That can be the provider's own way to disable or suspend the role, or a connection block for the role on the endpoints. A block by address alone is not enough: the role's credentials would still work from every address the block admits, yours included, so item 7 could not show the block. The migration role must still connect, because steps 7 and 8 need it. Record what the provider did and how to lift it. Continue only when items 6 and 7 pass.
+   **Without those privileges, stop here.** `ALTER ROLE` then stops with `permission denied to alter role`, and `pg_terminate_backend` with `permission denied to terminate process`. Put nothing weaker in their place, such as a new password: the role would keep its login, and another way to authenticate could still let it in. Ask the provider for a block that the provider enforces and that does what both commands do. It refuses every new connection of the application's role at every endpoint, the pooled one included, and it ends the role's open sessions. That can be the provider's own way to disable or suspend the role, or a connection block for the role on the endpoints. A block by address alone is not enough: the role's credentials would still work from every address the block admits, yours included, so item 7 could not show the block. The migration role must still connect, because steps 7 and 8 need it. Add the provider's block to the freeze record, with how it is lifted. Continue only when items 6 and 7 pass.
+
+   **When only one of the two commands succeeds,** keep what it did, record it, and ask the provider only for what is missing. For example, `ALTER ROLE` printed `ALTER ROLE`, but `pg_terminate_backend` stopped with `permission denied to terminate process`. No new session of the role can start, but the open ones keep running. Ask the provider to end them, with a block that it enforces, such as a connection block for the role. The freeze record then has two lines, the `NOLOGIN` and the block, and the reopen undoes both.
 
 6. **Prove that the role is locked out and no session is left.** As the migration role, with no other session of yours open:
 
@@ -215,22 +221,28 @@ The freeze does not rest on revoked privileges. The site goes into maintenance, 
 
    **Pass:** neither prints `1`; each ends with an error. After `NOLOGIN` the database answers `role "<application-role>" is not permitted to log in`. After a provider's block, the provider refuses the connection. Through a pooler, the error can come from the pooler, for example as a failed server login. The error `password authentication failed` proves nothing, because then the attempt did not use the role's real credentials: correct the pass file and run the commands again. They printed `1` in step 1, so they reach each endpoint as the application does.
 
-   If an attempt prints `1`, that endpoint does not depend on the role you locked out, for example a pooler that signs in to the database as a role of its own. Lock that role out as well, or ask the provider to block the endpoint, and run items 5 to 7 again.
+   If an attempt prints `1`, that endpoint does not depend on the role you locked out, for example a pooler that signs in to the database as a role of its own. Lock that role out as well, or ask the provider to block the endpoint. Add that action to the freeze record, and run items 5 to 7 again.
 
 8. **Change no schema during the freeze.** From the lockout until the write-enable checkpoint, or until you reopen the old provider, run no migration and no other schema change (DDL) on the old database. On the new database, run only the restore of step 7 and the grants of step 10.
 
 **Pass:** the site answers with the maintenance page, the lockout check passed twice, and every endpoint refused the application's credentials. Clients with cached DNS reach the old provider's maintenance page as well, and no session of the application's role can write to the old database.
 
-**Reopen the old provider** at any point before the write-enable checkpoint, to roll back. Give the role its login back first:
+**Reopen the old provider** at any point before the write-enable checkpoint, to roll back. Undo exactly what the freeze record lists, newest line first, and prove both endpoints before maintenance ends:
 
-```sh
-psql --dbname=service=magazine-old --no-psqlrc --variable=ON_ERROR_STOP=1 \
-  --command='ALTER ROLE "<application-role>" LOGIN'
-```
+1. **Undo each line of the freeze record, newest first.** For a `NOLOGIN` line, give that line's role its login back:
 
-After a provider's block instead, ask the provider to lift it. Then run the commands of item 7 again: each must print `1` now. Start the application again: `docker start "magazine-<running-revision>"`, the service manager, or the managed host's scaling. Check its health on its own address as in [step 6 of the deployment runbook](deployment.md#6-check-health-and-the-reader-against-the-deployed-revision). End maintenance by pointing the proxy or the host back at the application. Then re-enable both schedulers and the scheduled backup, and tell the owner to resume.
+   ```sh
+   psql --dbname=service=magazine-old --no-psqlrc --variable=ON_ERROR_STOP=1 \
+     --command='ALTER ROLE "<role-of-the-line>" LOGIN'
+   ```
 
-**Pass:** `psql` prints `ALTER ROLE`, or the provider confirms that its block is lifted. The commands of item 7 print `1`, the canonical origin's health check passes, and the first scheduler runs answer HTTP 200.
+   For a provider's block, ask the provider to lift it. Go on to the next line only after `psql` prints `ALTER ROLE` or the provider confirms. In the combined case of item 5, the provider lifts its block first, and then the application's role gets its login back.
+
+2. **Prove both endpoints.** Run the commands of item 7 again, which are the positive controls of step 1: `magazine-old-app` and `magazine-old-app-pooled` must each print `1` (the second only when the provider has a pooler). A refusal means that an action is still in place, recorded or not: find it, undo it, and run both again. Maintenance stays on until both print `1`.
+3. **Start the application again:** `docker start "magazine-<running-revision>"`, the service manager, or the managed host's scaling. Check its health on its own address as in [step 6 of the deployment runbook](deployment.md#6-check-health-and-the-reader-against-the-deployed-revision).
+4. **End maintenance** by pointing the proxy or the host back at the application. Then re-enable both schedulers and the scheduled backup, and tell the owner to resume.
+
+**Pass:** every line of the freeze record is undone, newest first. `psql` printed `ALTER ROLE` for each `NOLOGIN` line, and the provider confirmed each lifted block. Both positive controls print `1` before maintenance ends, the canonical origin's health check passes, and the first scheduler runs answer HTTP 200.
 
 ## 7. Back up and copy the database
 
