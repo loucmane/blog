@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -526,17 +527,37 @@ async function runbookBlocks(): Promise<CodeBlock[]> {
   return documents.flat()
 }
 
-/** The lines that restore-inventory.sh's SQL prints for one database, in its format. */
+/** The subscriber tables, whose rows restore-inventory.sh also compares by content. */
+const privacyTables = new Set([
+  'subscribers',
+  'subscriber_consents',
+  'subscription_events',
+  'subscription_tokens',
+])
+
+/**
+ * The lines that restore-inventory.sh's SQL prints for one database, in its format. Each row of a
+ * subscriber table also has a content line, with the SHA-256 of its contents: those that
+ * `contents` gives for its key, or the key itself.
+ */
 function inventoryLines(
   database: string,
   tables: Readonly<Record<string, readonly string[]>>,
   erased: readonly string[] = [],
+  contents: Readonly<Record<string, string>> = {},
 ): string[] {
+  const fingerprint = (key: string) =>
+    createHash('sha256')
+      .update(contents[key] ?? key)
+      .digest('hex')
   return [
     `database|${database}|16384|2026-11-27 13:00:00+00`,
     ...Object.entries(tables).flatMap(([table, keys]) => [
       `table|${table}`,
       ...keys.map((key) => `row|${table}|["${key}"]`),
+      ...(privacyTables.has(table)
+        ? keys.map((key) => `content|${table}|["${key}"]\t${fingerprint(key)}`)
+        : []),
     ]),
     ...erased.map((key) => `erased|["${key}"]`),
     'end',
@@ -993,6 +1014,39 @@ describe('restore inventory', () => {
     expect(erased.report).toBe(
       [
         'erased only in the frozen source: subscribers ["subscriber-1"]',
+        `STOP: a privacy or erasure record differs between the two sides; ${escalate}`,
+        '',
+      ].join('\n'),
+    )
+  })
+
+  it('stops on a privacy record whose contents differ under the same key', async () => {
+    const tables = {
+      articles: ['article-1'],
+      subscribers: ['subscriber-1'],
+      subscriber_consents: ['consent-1', 'consent-2'],
+    }
+    // A consent keeps its ID when its withdrawal date or its consent version changes, so only its
+    // contents can show the change, on either side.
+    const withdrawn = await runInventory({
+      'magazine-old': inventoryLines('damaged', tables, [], { 'consent-1': 'withdrawn later' }),
+      'magazine-new': inventoryLines('restored', tables),
+    })
+    const version = await runInventory({
+      'magazine-old': inventoryLines('damaged', tables),
+      'magazine-new': inventoryLines('restored', tables, [], { 'consent-2': 'version v2' }),
+    })
+    expect([withdrawn.status, version.status]).toEqual([0, 0])
+    expect(withdrawn.report).toBe(
+      [
+        'differs between the two sides: subscriber_consents ["consent-1"]',
+        `STOP: a privacy or erasure record differs between the two sides; ${escalate}`,
+        '',
+      ].join('\n'),
+    )
+    expect(version.report).toBe(
+      [
+        'differs between the two sides: subscriber_consents ["consent-2"]',
         `STOP: a privacy or erasure record differs between the two sides; ${escalate}`,
         '',
       ].join('\n'),
