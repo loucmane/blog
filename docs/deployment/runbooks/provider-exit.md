@@ -18,11 +18,11 @@ Keep the canonical origin. Owner authentication (`BETTER_AUTH_URL`), passkeys, f
 | Write-enable checkpoint     | 11–12: open the new host to the public or switch DNS to it, enable its schedulers, purge caches                                   | No; step 11 is the point of no return                                                           |
 | Accept and decommission     | 13: watch, restore the TTL, retire the old provider after approval                                                                | No                                                                                              |
 
-**Point of no return:** the write-enable checkpoint in step 11, when public traffic reaches the new host and its schedulers start. Record its time. Until then the old provider serves only a maintenance page, the application's role cannot log in to the old database, and no session of it is left there. The new host is reachable only from the verifying machine. The only writes its database takes are those of the operator's step 10 checks: the session and passkey records of the owner sign-in check, and the page-view and Web Vitals aggregates that the browser checks report. Going back before the checkpoint loses those check writes, and only those: nothing on the old provider needs them, and every write of the owner, the readers and the scheduled jobs is in the old database. After the checkpoint the new database holds owner edits, scheduled publications, outbox completions and reader subscriptions that the old one lacks. Going back is then a reverse provider exit: this runbook, run in the other direction.
+**Point of no return:** the write-enable checkpoint in step 11, when public traffic reaches the new host and its schedulers start. Record its time. Until then the old provider serves only a maintenance page, the application's role cannot connect to the old database through any endpoint, and no session of it is left there. The new host is reachable only from the verifying machine. The only writes its database takes are those of the operator's step 10 checks: the session and passkey records of the owner sign-in check, and the page-view and Web Vitals aggregates that the browser checks report. Going back before the checkpoint loses those check writes, and only those: nothing on the old provider needs them, and every write of the owner, the readers and the scheduled jobs is in the old database. After the checkpoint the new database holds owner edits, scheduled publications, outbox completions and reader subscriptions that the old one lacks. Going back is then a reverse provider exit: this runbook, run in the other direction.
 
 ## Connect to both databases
 
-Run every database command as the migration role, which owns the tables, from the repository root of the reviewed checkout, with PostgreSQL 18 client tools. Connect through libpq service names: `magazine-old` for the old database and `magazine-new` for the new one. Define both in a private libpq service file (mode 0600) with `sslmode=verify-full` and `sslrootcert=system`, and keep the passwords in a mode-0600 pass file. Only service names appear in the commands:
+Run every database command as the migration role, which owns the tables, from the repository root of the reviewed checkout, with PostgreSQL 18 client tools. The only exceptions are the checks that connect as an application role, through the `-app` services below. Connect through libpq service names: `magazine-old` for the old database and `magazine-new` for the new one. Define them in a private libpq service file (mode 0600) with `sslmode=verify-full` and `sslrootcert=system`, and keep the passwords in a mode-0600 pass file. Only service names appear in the commands:
 
 ```ini
 [magazine-old]
@@ -38,7 +38,30 @@ dbname=<database>
 user=<migration-role>
 sslmode=verify-full
 sslrootcert=system
+
+[magazine-old-app]
+host=<old-database-host>
+dbname=<database>
+user=<application-role>
+sslmode=verify-full
+sslrootcert=system
+
+[magazine-old-app-pooled]
+host=<old-pooled-host>
+dbname=<database>
+user=<application-role>
+sslmode=verify-full
+sslrootcert=system
+
+[magazine-new-app]
+host=<new-database-host>
+dbname=<database>
+user=<new-application-role>
+sslmode=verify-full
+sslrootcert=system
 ```
+
+The `-app` services sign in as an application role with its real credentials, so put the passwords of both application roles in the pass file as well, from the secret manager. `magazine-old-app` reaches the old database through its direct host, and `magazine-old-app-pooled` through the provider's pooled host, such as Neon's host name with `-pooler`. Leave the pooled service out when the provider has no pooler. Steps 1 and 6 use both, and step 10 uses `magazine-new-app`. A [whole-database restore](migration-rollback.md#restore-lost-rows) uses the same services, with the damaged database in place of the old one.
 
 Keep the service file, the pass file and every file the move saves in one private directory (mode 0700). In the shell you run the move from:
 
@@ -78,7 +101,16 @@ Record names, versions and settings, never secret values:
     --command="SELECT me.rolsuper OR (me.rolcreaterole AND pg_has_role(me.oid, app.oid, 'MEMBER WITH ADMIN OPTION') AND NOT app.rolsuper AND NOT app.rolreplication), me.rolsuper OR (NOT app.rolsuper AND (pg_has_role(me.oid, 'pg_signal_backend', 'USAGE') OR pg_has_role(me.oid, app.oid, 'USAGE'))) FROM pg_roles AS me, pg_roles AS app WHERE me.rolname = current_user AND app.rolname = '<application-role>'"
   ```
 
-  **Pass:** `t|t`. The first value says whether the migration role may take the application role's login away. That needs superuser, or `CREATEROLE` with `ADMIN OPTION` on the role. The second says whether it may end the role's sessions. That needs membership in the role or the privileges of `pg_signal_backend`. With an `f`, or no output because the role name is wrong, ask the provider now: for those privileges, or to lock the role out and end its sessions for you in step 6.
+  **Pass:** `t|t`. The first value says whether the migration role may take the application role's login away. That needs superuser, or `CREATEROLE` with `ADMIN OPTION` on the role. The second says whether it may end the role's sessions. That needs membership in the role or the privileges of `pg_signal_backend`. With an `f`, or no output because the role name is wrong, settle it with the provider now. Either it grants those privileges, or it agrees to the block that step 6 item 5 then asks for, and to how that block is lifted again.
+
+- **Application endpoints:** check that the application's role reaches the old database through every endpoint where its credentials work, with the `-app` services of [Connect to both databases](#connect-to-both-databases):
+
+  ```sh
+  psql --dbname=service=magazine-old-app --no-psqlrc --tuples-only --no-align --command='SELECT 1'
+  psql --dbname=service=magazine-old-app-pooled --no-psqlrc --tuples-only --no-align --command='SELECT 1'
+  ```
+
+  **Pass:** each prints `1`. Leave out the second command when the provider has no pooler. Step 6 item 7 runs the same commands, and then each must fail.
 
 - **Media:** bucket, endpoint, region, object count and size, versioning. Originals are listed in `media_assets`; renditions in `media_renditions` can be rebuilt.
 - **Configuration:** every variable the deployment sets, against the [central environment table](../reader-lab-preview.md#complete-environment-table).
@@ -105,7 +137,7 @@ Build the new deployment's environment from the central table. The operator re-p
 
 ## 4. Rehearse the move
 
-At least once before the real cutover, run steps 7 to 10 on a copy, without freezing the old provider. Copy the latest data with steps 7 to 9, and measure how long the database copy takes; that sets the freeze window. Run step 10 on the copy in full, with the new host closed to the public. Then rehearse the lockout on the new database: run items 5 and 6 of step 6 with `magazine-new` and the new application role, and record any provider or monitoring role that the check lists there, as in step 1. Give the role its login back as in the reopen at the end of step 6. Both procedures are then known to work on the new provider. Drop and recreate the new database so cutover starts empty.
+At least once before the real cutover, run steps 7 to 10 on a copy, without freezing the old provider. Copy the latest data with steps 7 to 9, and measure how long the database copy takes; that sets the freeze window. Run step 10 on the copy in full, with the new host closed to the public. Then rehearse the lockout on the new database: run items 5 to 7 of step 6 with `magazine-new`, the new application role and `magazine-new-app` in place of the old names, plus a pooled service when the new provider has a pooler. Record any provider or monitoring role that the check lists there, as in step 1. Give the role its login back as in the reopen at the end of step 6, and check that `magazine-new-app` connects again. Both procedures are then known to work on the new provider. Drop and recreate the new database so cutover starts empty.
 
 Also rehearse the fallback: restore the latest verified independent backup set with the [local restore drill](../backup-restore.md#repeatable-local-drill), using the encrypted-set source. That proves the set is usable before you depend on it.
 
@@ -114,14 +146,14 @@ Also rehearse the fallback: restore the latest verified independent backup set w
 At least one full current TTL before cutover, lower the TTL of the canonical host's records to 300 seconds. Record the original value. Check what resolvers see:
 
 ```sh
-dig +noall +answer <canonical-host>
+dig +noall +answer '<canonical-host>'
 ```
 
 **Pass:** the answer shows a TTL of 300 or less. Wait out the old TTL before you freeze.
 
 ## 6. Freeze the old provider
 
-The freeze does not rest on revoked privileges. The site goes into maintenance, the application's role loses its login, its sessions are ended, and a check that every role can run shows that none is left.
+The freeze does not rest on revoked privileges. The site goes into maintenance, the application's role loses its login, and its sessions are ended. A check that every role can run shows that no session is left, and connection attempts with the application's own credentials show that every endpoint refuses them.
 
 1. Ask the owner to stop editing and to leave the workspace.
 2. Disable both schedulers on the old provider, and pause the scheduled independent backup: step 7 takes the final one. Scheduled stories that fall due during the freeze publish on the first worker run after the write-enable checkpoint. Pending outbox events stay in the database and move with it.
@@ -160,7 +192,7 @@ The freeze does not rest on revoked privileges. The site goes into maintenance, 
 
    **Pass:** the first command prints `ALTER ROLE`. The second prints one `t` for each session it ended, or nothing when none was open. An `f` means a session did not exit within 10 seconds: run the second command again.
 
-   Without the privilege it needs, `ALTER ROLE` stops with `permission denied to alter role`, and `pg_terminate_backend` with `permission denied to terminate process`. Then stop, and ask the provider to lock the role out and end its sessions. Or rotate the application role's password through the provider, keep the new password out of the application's configuration, and ask the provider to end the role's sessions. Continue only when item 6 passes.
+   **Without those privileges, stop here.** `ALTER ROLE` then stops with `permission denied to alter role`, and `pg_terminate_backend` with `permission denied to terminate process`. Put nothing weaker in their place, such as a new password: the role would keep its login, and another way to authenticate could still let it in. Ask the provider for a block that the provider enforces and that does what both commands do. It refuses every new connection of the application's role at every endpoint, the pooled one included, and it ends the role's open sessions. That can be the provider's own way to disable or suspend the role, or a connection block for the role on the endpoints. A block by address alone is not enough: the role's credentials would still work from every address the block admits, yours included, so item 7 could not show the block. The migration role must still connect, because steps 7 and 8 need it. Record what the provider did and how to lift it. Continue only when items 6 and 7 pass.
 
 6. **Prove that the role is locked out and no session is left.** As the migration role, with no other session of yours open:
 
@@ -170,13 +202,24 @@ The freeze does not rest on revoked privileges. The site goes into maintenance, 
      --command="SELECT usename, count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename IS NOT NULL AND pid <> pg_backend_pid() GROUP BY 1 ORDER BY 1"
    ```
 
-   **Pass:** the first line is `f`, so the role cannot log in. No line follows, apart from one for each provider or monitoring role that step 1 recorded as not writing: no session other than this one is open in the old database. Wait two minutes and run it again. It must pass again, so that a worker that reconnected or was still running shows up. Record the time of the second pass as the freeze time. After a password rotation instead of `NOLOGIN`, the first line stays `t`: record the rotation, and rely on the second part, run twice.
+   **Pass:** the first line is `f`, so the role cannot log in. No line follows, apart from one for each provider or monitoring role that step 1 recorded as not writing: no session other than this one is open in the old database. Wait two minutes and run it again. It must pass again, so that a worker that reconnected or was still running shows up. Record the time of the second pass as the freeze time. When the provider blocks the role's connections instead of `NOLOGIN`, the first line can stay `t`. The second part must still pass twice, and item 7 then shows that the role cannot connect.
 
    The check needs no view of other sessions' statistics, no privilege accounting and no saved ACL. Every role can read `rolcanlogin`, and the database, process ID and role of every session; the query filters on those alone. Without membership in a role or the privileges of `pg_read_all_stats`, PostgreSQL hides that role's backend type, state and times. A filter such as `backend_type = 'client backend'` would therefore drop exactly the sessions that the check looks for. `usename IS NOT NULL` leaves out the server's own processes, such as autovacuum, which have no role.
 
-7. **Change no schema during the freeze.** From the lockout until the write-enable checkpoint, or until you reopen the old provider, run no migration and no other schema change (DDL) on the old database. On the new database, run only the restore of step 7 and the grants of step 10.
+7. **Prove that the application's credentials are refused.** Run the commands of step 1's application endpoints again, as the application's role with its real credentials:
 
-**Pass:** the site answers with the maintenance page, and the lockout check passed twice. Clients with cached DNS reach the old provider's maintenance page as well, and no session of the application's role can write to the old database.
+   ```sh
+   psql --dbname=service=magazine-old-app --no-psqlrc --tuples-only --no-align --command='SELECT 1'
+   psql --dbname=service=magazine-old-app-pooled --no-psqlrc --tuples-only --no-align --command='SELECT 1'
+   ```
+
+   **Pass:** neither prints `1`; each ends with an error. After `NOLOGIN` the database answers `role "<application-role>" is not permitted to log in`. After a provider's block, the provider refuses the connection. Through a pooler, the error can come from the pooler, for example as a failed server login. The error `password authentication failed` proves nothing, because then the attempt did not use the role's real credentials: correct the pass file and run the commands again. They printed `1` in step 1, so they reach each endpoint as the application does.
+
+   If an attempt prints `1`, that endpoint does not depend on the role you locked out, for example a pooler that signs in to the database as a role of its own. Lock that role out as well, or ask the provider to block the endpoint, and run items 5 to 7 again.
+
+8. **Change no schema during the freeze.** From the lockout until the write-enable checkpoint, or until you reopen the old provider, run no migration and no other schema change (DDL) on the old database. On the new database, run only the restore of step 7 and the grants of step 10.
+
+**Pass:** the site answers with the maintenance page, the lockout check passed twice, and every endpoint refused the application's credentials. Clients with cached DNS reach the old provider's maintenance page as well, and no session of the application's role can write to the old database.
 
 **Reopen the old provider** at any point before the write-enable checkpoint, to roll back. Give the role its login back first:
 
@@ -185,9 +228,9 @@ psql --dbname=service=magazine-old --no-psqlrc --variable=ON_ERROR_STOP=1 \
   --command='ALTER ROLE "<application-role>" LOGIN'
 ```
 
-Then start the application again: `docker start "magazine-<running-revision>"`, the service manager, or the managed host's scaling. Check its health on its own address as in [step 6 of the deployment runbook](deployment.md#6-check-health-and-the-reader-against-the-deployed-revision). End maintenance by pointing the proxy or the host back at the application. Then re-enable both schedulers and the scheduled backup, and tell the owner to resume. If you rotated the password instead, put the new password in the application's secret before you start it.
+After a provider's block instead, ask the provider to lift it. Then run the commands of item 7 again: each must print `1` now. Start the application again: `docker start "magazine-<running-revision>"`, the service manager, or the managed host's scaling. Check its health on its own address as in [step 6 of the deployment runbook](deployment.md#6-check-health-and-the-reader-against-the-deployed-revision). End maintenance by pointing the proxy or the host back at the application. Then re-enable both schedulers and the scheduled backup, and tell the owner to resume.
 
-**Pass:** `psql` prints `ALTER ROLE`, the canonical origin's health check passes, and the first scheduler runs answer HTTP 200.
+**Pass:** `psql` prints `ALTER ROLE`, or the provider confirms that its block is lifted. The commands of item 7 print `1`, the canonical origin's health check passes, and the first scheduler runs answer HTTP 200.
 
 ## 7. Back up and copy the database
 
@@ -250,21 +293,29 @@ psql --dbname=service=magazine-new --no-psqlrc --tuples-only --no-align --comman
 
 ## 9. Copy and check media originals
 
-Copy with an S3-compatible client that can read the old bucket and write the new one. rclone is one example, with both remotes in a private configuration file. Originals are immutable: a key never receives new bytes. You can therefore copy most of them during the rehearsal and copy only the new ones now:
+Copy with an S3-compatible client that can read the old bucket and write the new one. rclone is one example, with both remotes in a private configuration file. First set three variables in the shell you run the move from: the private directory of [Connect to both databases](#connect-to-both-databases), and both buckets as rclone `remote:bucket` names. The commands below read them, so nothing in the commands needs editing:
 
 ```sh
-rclone copy --immutable --checksum old:<old-bucket> new:<new-bucket>
+private_dir='/absolute/private/exit'
+old_bucket='old:<old-bucket>'
+new_bucket='new:<new-bucket>'
 ```
 
-Then check every original against the SHA-256 that the application recorded when it stored it. Paste the block as it is, whatever your shell: it runs the check under Bash, because `set -o pipefail` is a Bash option, and `/bin/sh` on Debian and Ubuntu refuses it. The check stops at the first failed command, so a failed `psql` or `rclone` cannot leave an empty list that passes. It also compares the number of listed originals with the database's own count:
+Originals are immutable: a key never receives new bytes. You can therefore copy most of them during the rehearsal and copy only the new ones now:
 
 ```sh
-bash -euo pipefail <<'EOF'
-cd /absolute/private/exit
+rclone copy --immutable --checksum "$old_bucket" "$new_bucket"
+```
+
+Then check every original against the SHA-256 that the application recorded when it stored it. Paste the block as it is, whatever your shell. It takes the directory and the bucket from the variables above as its two arguments, and stops at once when either is empty. It runs the check under Bash, because `set -o pipefail` is a Bash option, and `/bin/sh` on Debian and Ubuntu refuses it. The check stops at the first failed command, so a failed `psql` or `rclone` cannot leave an empty list that passes. It also compares the number of listed originals with the database's own count:
+
+```sh
+bash -euo pipefail -s -- "$private_dir" "$new_bucket" <<'EOF'
+cd "${1:?set private_dir first}"
 psql --dbname=service=magazine-new --no-psqlrc --variable=ON_ERROR_STOP=1 --tuples-only --no-align \
   --field-separator='  ' --command='SELECT original_sha256, original_key FROM media_assets' \
   | LC_ALL=C sort > expected.sha256
-rclone hashsum sha256 --download new:<new-bucket> | LC_ALL=C sort > copied.sha256
+rclone hashsum sha256 --download "${2:?set new_bucket first}" | LC_ALL=C sort > copied.sha256
 originals=$(psql --dbname=service=magazine-new --no-psqlrc --variable=ON_ERROR_STOP=1 \
   --tuples-only --no-align --command='SELECT count(*) FROM media_assets')
 test "$(wc -l < expected.sha256)" -eq "$originals"
@@ -280,7 +331,7 @@ EOF
 
 The public cannot reach the new host until the write-enable checkpoint in step 11. Its firewall or proxy admits only the verifying machine (step 2), and public traffic still reaches the old provider's maintenance page. The application starts with its normal role, and the operator runs every check below from the verifying machine only.
 
-1. **Grant the new application role its privileges.** The restore copied none. As the migration role:
+1. **Grant the new application role its privileges.** The restore copied none. As the migration role, with the statements of step 1, which are all the privileges the role needs:
 
    ```sh
    psql --dbname=service=magazine-new --no-psqlrc --variable=ON_ERROR_STOP=1 \
@@ -290,11 +341,21 @@ The public cannot reach the new host until the write-enable checkpoint in step 1
 
    **Pass:** `psql` prints `GRANT` and `ALTER DEFAULT PRIVILEGES`. The role can read and write every table now, and every table that a later migration creates as the migration role.
 
-2. **Start the application, closed to the public.** Deploy the same immutable revision: the retained image by digest, or the same commit built as in steps 2 and 5 of the [deployment runbook](deployment.md). Start it with the new configuration, its normal role and the schedulers still disabled. Check it through the canonical name. Use `curl --resolve <canonical-host>:443:<new-host-address>` for HTTP checks. On the verifying machine only, map the name to the new address in its hosts file for the browser checks.
+2. **Check the role's access before the application uses it.** As the new application role, through `magazine-new-app`, read one row of a core table, then the publication version, which is the health check's database read:
+
+   ```sh
+   psql --dbname=service=magazine-new-app --no-psqlrc --variable=ON_ERROR_STOP=1 --tuples-only --no-align \
+     --command='SELECT 1 FROM articles LIMIT 1' \
+     --command='SELECT version FROM content_publication_state WHERE id = 1'
+   ```
+
+   **Pass:** it prints `1`, then the publication version, a number. An error such as `permission denied for table articles` means that the role lacks a grant: correct item 1 and run the check again. Start nothing until it passes.
+
+3. **Start the application, closed to the public.** Deploy the same immutable revision: the retained image by digest, or the same commit built as in steps 2 and 5 of the [deployment runbook](deployment.md). Start it with the new configuration, its normal role and the schedulers still disabled. Check it through the canonical name. Use `curl --resolve '<canonical-host>:443:<new-host-address>'` for HTTP checks. On the verifying machine only, map the name to the new address in its hosts file for the browser checks.
 
    **Pass:** steps 6 and 7 of the deployment runbook pass against the new host, owner sign-in included: a published story's images, the revision evidence for the new host's platform, both worker routes refusing calls without their credential, and the owner or a designated test owner signing in at `/owner/sign-in`, opening and previewing a draft, and signing out. The operator never handles the owner's password. Also check the redirects: an old slug answers `308` to the story's current path, a removed story answers `410`, `/blog/<slug>` answers `308` to `/stories/<slug>`, and HTTP and `www` reach the canonical HTTPS origin. From a machine that the firewall does not admit, the same `curl --resolve` request fails to connect. Remove the hosts-file entry afterwards.
 
-3. **Keep to the checks' own writes.** Save nothing, publish nothing and subscribe to nothing on the new host; the owner must not edit. The new database then takes only the checks' own writes:
+4. **Keep to the checks' own writes.** Save nothing, publish nothing and subscribe to nothing on the new host; the owner must not edit. The new database then takes only the checks' own writes:
    - the owner sign-in's session, which sign-out deletes again;
    - with a passkey, its challenge, which sign-in deletes once used, and the passkey's signature counter;
    - the page-view and Web Vitals aggregates that the browser checks report to `/api/vitals`.
@@ -312,7 +373,7 @@ This is the point of no return. Pass it only after step 10 passes and you accept
 3. Tell the owner they can edit again.
 
 ```sh
-dig +noall +answer <canonical-host>
+dig +noall +answer '<canonical-host>'
 curl --silent --show-error --fail "https://<canonical-host>/api/health"
 curl --silent --show-error --fail "https://<canonical-host>/build-revision.txt"
 ```

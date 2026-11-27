@@ -2,7 +2,7 @@
 
 **Status:** Procedure; the managed host, DNS, proxy and scheduler are not provisioned yet
 
-**Updated:** 2026-11-26
+**Updated:** 2026-11-27
 
 This is for the maintainer who deploys a reviewed commit; the magazine owner runs none of these commands. It follows the [target platform's deployment sequence](../target-platform.md#deployment-sequence). Each step gives its commands and the result that lets you continue. Stop at the first failure.
 
@@ -19,7 +19,7 @@ The target platform is still provisional: Vercel, Neon and R2 are candidates, no
 ## 1. Verify the clean commit and frozen install
 
 ```sh
-revision=<reviewed-40-character-commit>
+revision='<reviewed-40-character-commit>'
 git fetch origin
 git checkout --detach "$revision"
 git rev-parse HEAD
@@ -141,7 +141,7 @@ docker run --rm --read-only --network magazine \
   --env-file /secure/path/migration.env "$image" node scripts/migrate.mjs
 ```
 
-The migration identity is the revision, the applied IDs and their checksums. The ledger stores each forward file's SHA-256, which `sha256sum packages/web/migrations/<id>.sql` prints.
+The migration identity is the revision, the applied IDs and their checksums. The ledger stores each forward file's SHA-256, which `sha256sum 'packages/web/migrations/<id>.sql'` prints.
 
 **Pass:** the first dry run prints the `Target:` line step 3 checked and lists exactly the IDs reviewed for this release. The apply prints `Applied: n; already applied: m.` and `Migration apply complete.` The last dry run prints `Pending migrations (0):` and `(none)`. Every command exits 0.
 
@@ -152,7 +152,7 @@ Stop on any other result. An unknown migration means the wrong release. A checks
 Choose `candidate_port`, a loopback port that the running release does not use. Alternate between two ports, for example 3001 and 3002, so that a repeat release never takes the port of the release it replaces:
 
 ```sh
-candidate_port=<3001 or 3002, whichever the running release does not use>
+candidate_port='<3001 or 3002, whichever the running release does not use>'
 ss -Hltn "sport = :$candidate_port"
 docker ps --filter "publish=$candidate_port" --format '{{.Names}}'
 ```
@@ -196,14 +196,16 @@ The second command is for the container only. On Node or a managed host, check t
 
 **Pass:** the health check returns HTTP 200, and in its JSON the top-level `status` is `ok` and `checks.database.status` is `up`. `degraded` passes only after you review the named check and its reason, for example `checks.jobQueue` with `backlog`. HTTP 503 or `"status":"down"` fails. While the console email sender is configured, `checks.email.status` is `configured_for_development`. The container's revision file prints `$revision`.
 
-Then request the reader and distribution routes. Replace `<published-slug>` with a story that is published now and `<previous-slug>` with a slug that story used before, if it has one:
+Then request the reader and distribution routes. Set `published_slug` to a story that is published now and `previous_slug` to a slug that story used before, if it has one:
 
 ```sh
-for route in / /stories/<published-slug> /feed.xml /sitemap.xml /sitemaps/1.xml /robots.txt; do
+published_slug='<published-slug>'
+previous_slug='<previous-slug>'
+for route in / "/stories/$published_slug" /feed.xml /sitemap.xml /sitemaps/1.xml /robots.txt; do
   curl --silent --show-error --output /dev/null --write-out "%{http_code} %{content_type} $route\n" "$host$route"
 done
 curl --silent --show-error --output /dev/null --write-out '%{http_code} %{redirect_url}\n' \
-  "$host/stories/<previous-slug>"
+  "$host/stories/$previous_slug"
 ```
 
 **Pass:** `200` with `text/html` for `/` and the story, `application/rss+xml` for the feed, `application/xml` for both sitemap documents and `text/plain` for robots. The old slug answers `308` with the current story path. Open the story in a browser and check that its images load from `/api/media/…`.

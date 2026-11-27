@@ -257,6 +257,14 @@ const bashOnly: ReadonlyArray<
   ['bare', /[<>]\(/, 'process substitution'],
 ]
 
+/**
+ * A `<placeholder>` that the shell reads, because no quote or comment hides it. The shell takes it
+ * for a redirection, so the pasted command is a syntax error or reads and writes the wrong files.
+ * A real redirection such as `< /dev/null` or `<"$file"` never starts with a letter or digit that
+ * runs on to a closing `>`; a `<` after another `<` or a digit belongs to an operator.
+ */
+const placeholder = /(?<![<\d])<([A-Za-z0-9](?:[^<>]*[^<>\s])?)>/g
+
 /** Parameters that zsh reserves: `path` is tied to PATH, and `status` is read-only. */
 const zshReserved = ['argv', 'cdpath', 'fpath', 'manpath', 'path', 'pipestatus', 'status']
 const zshReservedUse = new RegExp(
@@ -414,9 +422,9 @@ function unfedInputs(
 /**
  * Each way a runbook's pasted shell blocks fail in the operator's shell; empty when none do.
  * The operator may paste into sh, bash or zsh, so a block must work in all three, or run its
- * bash-only lines under bash. In a heredoc that a shell reads as its script, every command that
- * reads standard input must have it redirected or fed. `exists` says whether a
- * repository-relative file exists.
+ * bash-only lines under bash. A placeholder must sit inside quotes, in the shell and in heredoc
+ * scripts alike. In a heredoc that a shell reads as its script, every command that reads standard
+ * input must have it redirected or fed. `exists` says whether a repository-relative file exists.
  */
 function shellProblems(blocks: readonly CodeBlock[], exists: (file: string) => boolean): string[] {
   const problems: string[] = []
@@ -439,6 +447,13 @@ function shellProblems(blocks: readonly CodeBlock[], exists: (file: string) => b
       const reserved = zshReservedUse.exec(entry.bare)
       if (reserved) {
         problems.push(`${where} names a variable ${reserved[1] ?? reserved[2]}, which zsh reserves`)
+      }
+    }
+    for (const entry of lines.filter(({ reader }) => reader !== 'data')) {
+      for (const [, name = ''] of entry.bare.matchAll(placeholder)) {
+        problems.push(
+          `${block.file}:${entry.line} has the placeholder <${name}> outside quotes, which the shell reads as a redirection`,
+        )
       }
     }
     for (const command of shellCommands(lines)) {
@@ -587,7 +602,7 @@ describe('migration rollback runbook', () => {
 })
 
 describe('runbook shell blocks', () => {
-  it('run under sh, bash and zsh, stop psql at the first error and keep heredoc scripts whole', async () => {
+  it('run under sh, bash and zsh, quote placeholders, stop psql at the first error and keep heredoc scripts whole', async () => {
     const blocks = await runbookBlocks()
     // Guard against an empty or wrong scan root.
     expect(new Set(blocks.map(({ file }) => file))).toEqual(
@@ -669,6 +684,37 @@ describe('runbook shell blocks', () => {
     ])
   })
 
+  it('reports a placeholder outside quotes, which the shell reads as a redirection', () => {
+    const document = [
+      '```sh',
+      'dig +noall +answer <canonical-host>',
+      "dig +noall +answer '<canonical-host>'",
+      'curl --silent "https://<canonical-host>/api/health"',
+      'rclone copy --immutable --checksum old:<old-bucket> new:<new-bucket>',
+      'candidate_port=<3001 or 3002>',
+      '# Replace <canonical-host> before you paste.',
+      'wc -l < expected.sha256 > count.txt',
+      'sort <"$file" >sorted.txt',
+      "psql --variable=ON_ERROR_STOP=1 --file=- <<'SQL'",
+      "SELECT '<not-shell>' WHERE 1 <2 AND 3> 2;",
+      'SQL',
+      "new_bucket='new:<new-bucket>'",
+      `bash -euo pipefail -s -- "$new_bucket" <<'EOF'`,
+      'rclone hashsum sha256 --download new:<new-bucket>',
+      'rclone hashsum sha256 --download "$1"',
+      'EOF',
+      '```',
+    ].join('\n')
+    const reads = 'outside quotes, which the shell reads as a redirection'
+    expect(shellProblems(codeBlocks('synthetic.md', document), () => true)).toEqual([
+      `synthetic.md:2 has the placeholder <canonical-host> ${reads}`,
+      `synthetic.md:5 has the placeholder <old-bucket> ${reads}`,
+      `synthetic.md:5 has the placeholder <new-bucket> ${reads}`,
+      `synthetic.md:6 has the placeholder <3001 or 3002> ${reads}`,
+      `synthetic.md:15 has the placeholder <new-bucket> ${reads}`,
+    ])
+  })
+
   it('reports psql scripts without ON_ERROR_STOP and missing files', () => {
     const present = 'packages/web/migrations/0010_subscriber_privacy_events.down.sql'
     const document = [
@@ -678,7 +724,7 @@ describe('runbook shell blocks', () => {
       `  --file=${present}`,
       'psql --no-psqlrc --command="SELECT 1"',
       'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --file="$incident_dir/repair.sql"',
-      'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --file=packages/web/migrations/<id>.down.sql',
+      "psql --no-psqlrc --variable=ON_ERROR_STOP=1 --file='packages/web/migrations/<id>.down.sql'",
       // The --file here is docker compose's, not psql's.
       'docker compose --file packages/web/tests/content/docker-compose.yml exec postgres \\',
       '  psql --command="SELECT 1" | sort',

@@ -2,7 +2,7 @@
 
 **Status:** Procedure for the reviewed migrations; not yet exercised on a hosted database
 
-**Updated:** 2026-11-26
+**Updated:** 2026-11-27
 
 Read this before you apply a release that contains migrations, and before you undo one. It lists every forward migration in [`packages/web/migrations`](../../../packages/web/migrations/) with its down file, what that file destroys or refuses, the decision for a production database, and the application releases that expect the migration. The [deployment runbook](deployment.md) sends you here from its migration step. The [rollback rehearsal](rollback-rehearsal.md) exercises one rollback and one refusal on disposable fixtures.
 
@@ -47,12 +47,13 @@ Before you start:
 
 Roll back one migration at a time, newest first, and keep the list of IDs rolled back so far: it is the pending list you expect. Each down file except 0001's deletes its own ledger row. You cannot skip one, because the migration command refuses a ledger with an ordering gap.
 
-For each migration, from the repository root of the release you are rolling back:
+For each migration, from the repository root of the release you are rolling back, with its ID in `migration`:
 
 ```sh
+migration='<migration-id>'
 node packages/web/scripts/migrate.mjs
 psql --no-psqlrc --variable=ON_ERROR_STOP=1 --single-transaction \
-  --file=packages/web/migrations/<migration-id>.down.sql
+  --file="packages/web/migrations/$migration.down.sql"
 node packages/web/scripts/migrate.mjs
 ```
 
@@ -233,15 +234,56 @@ The commit in the last column introduced the migration; releases from it onward 
 
 Use this when a down file ran on real data, or when rows are lost or corrupted another way. The database and the media originals are restored together. A restored row names its original by key and SHA-256, so the bucket the application uses must hold every one of them before writes resume.
 
-1. Pause the schedulers, ask the owner to stop editing, and keep the damaged database unchanged for investigation.
-2. Choose the newest verified independent backup set that predates the damage. Restore it with the [local restore drill](../backup-restore.md#repeatable-local-drill) from the encrypted set into a fresh isolated loopback database and bucket. That proves the set. The drill keeps both targets, and its bucket holds the set's verified originals.
-3. **Database.** For a whole-database restore, create an empty database on the provider with PostgreSQL 18 and `pg_trgm` available. Move the restored copy into it with the standard tools: `pg_dump --format=custom --no-owner --no-privileges` from the drill's target database, then `pg_restore --no-owner --no-privileges --exit-on-error --single-transaction` into the new database. The provider's point-in-time recovery into a new database is an alternative when its window covers the moment before the damage. The drill restores encrypted sets only into loopback targets; no command yet restores a set directly into a hosted database.
-4. **Media originals.** Choose the bucket the application will use, and copy the originals into it from the drill's target bucket. Use an S3-compatible client, for example rclone with both remotes in a private configuration file.
-   - Usually keep the live bucket. Originals are immutable, so copy in only the ones it lacks: `rclone copy --immutable --checksum drill:<drill-target-bucket> live:<live-bucket>`. With `--immutable`, rclone stops instead of replacing an object whose bytes differ. Investigate any such object before you continue.
-   - If the live bucket is damaged too, create a new private bucket, copy every original into it the same way, and switch the application's media settings to it in step 6.
-   - Never point the application at the drill's bucket. It is an isolated loopback target, removed after the drill.
-5. **Check the database and the bucket together, before writes resume.** With `DATABASE_URL` set for the new database, `node packages/web/scripts/migrate.mjs` must name the new database on its `Target:` line and report `Pending migrations (0)` for the release you will run. Then run the [media check](provider-exit.md#9-copy-and-check-media-originals) with the new database's service name and the chosen bucket's remote in place of `magazine-new` and `new:<new-bucket>`. It must print `media check passed`. Compare the new database's row counts with the counts in the drill's evidence.
-6. Point the application's `DATABASE_URL` at the new database, and its media settings at the chosen bucket when it changed, then redeploy. Follow the [restore contract](../backup-restore.md#restore-drill): owner sign-in, public stories with their images, redirects and schedules. Resume the schedulers. Keep the damaged database read-only until the owner confirms the content.
-7. To repair one table instead, such as bylines, copy only its rows from the drill's target database into the live table in one transaction. Do this only when the rows depend on nothing that changed since the snapshot.
+A whole-database restore moves the application to a new database, as a [provider exit](provider-exit.md) does, and uses that runbook's freeze and checks. Define the libpq services of its [Connect to both databases](provider-exit.md#connect-to-both-databases): `magazine-old` and the `magazine-old-app` services name the damaged database, and `magazine-new` and `magazine-new-app` the new database of step 3.
 
-Writes after the backup snapshot are lost. Compare with the owner's recent work before switching, and record the set ID, the steps and the outcome in the incident record, without content or credentials.
+1. **Freeze the damaged database** with [step 6 of the provider exit](provider-exit.md#6-freeze-the-old-provider), items 1 to 8, as written there. First run three checks of that runbook's [step 1](provider-exit.md#1-inventory-the-old-provider) against the damaged database, because step 6 relies on them: the database roles, the lockout privileges and the application endpoints. Read its old database as the damaged one, and its write-enable checkpoint as the switch in step 8 below. The damaged database needs no final backup, because it stays unchanged. Pausing the schedulers and owner edits is not enough on its own: the public subscription form still writes to the damaged database, and a subscription accepted there after the snapshot would be lost at the switch. The freeze serves the maintenance page, pauses both schedulers and the scheduled backup, lets worker runs settle, then locks the application's role out and proves it. Record the freeze time. Keep the damaged database unchanged for investigation, apart from the one-table repair of step 9. To give up instead, reopen as at the end of that step 6.
+2. Choose the newest verified independent backup set that predates the damage. Restore it with the [local restore drill](../backup-restore.md#repeatable-local-drill) from the encrypted set into a fresh isolated loopback database and bucket. That proves the set. The drill keeps both targets, and its bucket holds the set's verified originals.
+3. **Database.** For a whole-database restore, create an empty database on the provider with PostgreSQL 18 and `pg_trgm` available. Move the restored copy into it with the standard tools, as the migration role: `pg_dump --format=custom --no-owner --no-privileges` from the drill's target database, then `pg_restore --no-owner --no-privileges --exit-on-error --single-transaction` into the new database. The provider's point-in-time recovery into a new database is an alternative when its window covers the moment before the damage. The drill restores encrypted sets only into loopback targets; no command yet restores a set directly into a hosted database.
+4. **Media originals.** Choose the bucket the application will use, and copy the originals into it from the drill's target bucket. Use an S3-compatible client, for example rclone with both remotes in a private configuration file.
+   - Usually keep the live bucket. Originals are immutable, so copy in only the ones it lacks: `rclone copy --immutable --checksum 'drill:<drill-target-bucket>' 'live:<live-bucket>'`. With `--immutable`, rclone stops instead of replacing an object whose bytes differ. Investigate any such object before you continue.
+   - If the live bucket is damaged too, create a new private bucket, copy every original into it the same way, and switch the application's media settings to it in step 8.
+   - Never point the application at the drill's bucket. It is an isolated loopback target, removed after the drill.
+5. **Give the new database an application role.** The restore copies no grants (`--no-privileges`), so no separate application role can read the restored tables yet. Use a role that the freeze did not lock out:
+   - When the new database is in the same PostgreSQL cluster as the damaged one, create a new role for it, as [step 1 of the provider exit](provider-exit.md#1-inventory-the-old-provider) does, with `CREATE ROLE` and `\password` in `psql --dbname=service=magazine-new --no-psqlrc`, or through the provider. Roles belong to the whole cluster, so the locked-out role stays locked out, and nothing reaches the damaged database through it.
+   - In another cluster, such as the provider's point-in-time recovery into a new branch, roles are separate: use the application's role there, or create it as above when it does not exist.
+
+   Then grant the role its privileges and check its access with items 1 and 2 of [step 10 of the provider exit](provider-exit.md#10-start-and-check-the-new-provider-closed-to-the-public). Item 1 runs the same `GRANT` statements as that runbook's step 1, in `magazine-new`. Item 2 reads one row of a core table and the health check's publication version as the role, through `magazine-new-app`. Both must pass before the application is switched to the new database.
+
+6. **Check the database and the bucket together, before writes resume.** With `DATABASE_URL` set for the new database and the migration role, `node packages/web/scripts/migrate.mjs` must name the new database on its `Target:` line and report `Pending migrations (0)` for the release you will run. Then run the [media check](provider-exit.md#9-copy-and-check-media-originals), with `private_dir` set to the private directory and `new_bucket` to the chosen bucket's remote. It checks `magazine-new`, and must print `media check passed`. Compare the new database's row counts with the counts in the drill's evidence.
+7. **Reconcile what changed after the snapshot.** The damaged database holds every write between the set's `snapshotAt` and the freeze time, and the new database holds none of them. The rule: switch only when each of those changes is reconciled or explicitly accepted, and the incident record says which. List them in the damaged database, as the migration role, with the set's `snapshotAt`:
+
+   ```sh
+   snapshot_at='<snapshotAt of the chosen set>'
+   changes="SELECT table_name, row_count FROM (VALUES
+     ('articles', (SELECT count(*) FROM articles WHERE updated_at > '$snapshot_at')),
+     ('article_revisions', (SELECT count(*) FROM article_revisions WHERE created_at > '$snapshot_at')),
+     ('article_autosaves', (SELECT count(*) FROM article_autosaves WHERE created_at > '$snapshot_at')),
+     ('authors', (SELECT count(*) FROM authors WHERE updated_at > '$snapshot_at')),
+     ('taxonomies', (SELECT count(*) FROM taxonomies WHERE updated_at > '$snapshot_at')),
+     ('slug_redirects', (SELECT count(*) FROM slug_redirects WHERE created_at > '$snapshot_at')),
+     ('media_assets', (SELECT count(*) FROM media_assets WHERE updated_at > '$snapshot_at')),
+     ('reusable_blocks', (SELECT count(*) FROM reusable_blocks WHERE updated_at > '$snapshot_at')),
+     ('publication_settings', (SELECT count(*) FROM publication_settings WHERE updated_at > '$snapshot_at')),
+     ('publishing_jobs', (SELECT count(*) FROM publishing_jobs WHERE updated_at > '$snapshot_at')),
+     ('outbox_events', (SELECT count(*) FROM outbox_events WHERE updated_at > '$snapshot_at')),
+     ('audit_events', (SELECT count(*) FROM audit_events WHERE created_at > '$snapshot_at')),
+     ('owner_users', (SELECT count(*) FROM owner_users WHERE updated_at > '$snapshot_at')),
+     ('owner_passkeys', (SELECT count(*) FROM owner_passkeys WHERE created_at > '$snapshot_at')),
+     ('subscribers', (SELECT count(*) FROM subscribers WHERE updated_at > '$snapshot_at')),
+     ('subscriber_consents', (SELECT count(*) FROM subscriber_consents WHERE greatest(granted_at, withdrawn_at) > '$snapshot_at')),
+     ('subscription_events', (SELECT count(*) FROM subscription_events WHERE created_at > '$snapshot_at'))
+   ) AS changed (table_name, row_count) WHERE row_count > 0 ORDER BY table_name"
+   psql --dbname=service=magazine-old --no-psqlrc --variable=ON_ERROR_STOP=1 --tuples-only --no-align \
+     --command="$changes"
+   ```
+
+   It prints one line for each table with rows created or changed after the snapshot, by their own timestamps, and how many. No line means that nothing changed there. Rows deleted after the snapshot cannot show: ask the owner what they removed. For each line:
+   - **Reconcile** the change: write it into the new database in one transaction, from the damaged database's rows, or let the owner make it again once the site is back. Completed outbox events matter too: an event that is pending again in the new database sends its email a second time.
+   - **Or accept** its loss, explicitly: the owner agrees, and the incident record names the table and the count.
+
+   Never accept losing an unsubscribe or an erasure. It would bring back an address that asked to leave. The page-view and Web Vitals aggregates of the days since the snapshot are lost as well; they hold no personal data. If you wrote `media_assets` rows, run the media check of step 6 again.
+
+8. **Switch.** Point the application's `DATABASE_URL` at the new database and the role of step 5, its media settings at the chosen bucket when it changed, and the scheduled backup's source at the new database. Redeploy the application, check its health on its own address as in [step 6 of the deployment runbook](deployment.md#6-check-health-and-the-reader-against-the-deployed-revision), and end maintenance. Follow the [restore contract](../backup-restore.md#restore-drill): owner sign-in, public stories with their images, redirects and schedules. Then resume the schedulers and the scheduled backup, and tell the owner to resume. Keep the damaged database, with its application role locked out, until the owner confirms the content.
+9. **To repair one table instead**, such as bylines, follow steps 1 and 2 and list the changes as in step 7. Then copy only that table's rows from the drill's target database into the live table in one transaction, as the migration role. Do this only when the rows depend on nothing that changed since the snapshot. Then reopen the live database as at the end of [step 6 of the provider exit](provider-exit.md#6-freeze-the-old-provider).
+
+Record the set ID, the freeze time, each change after the snapshot with how it was reconciled or who accepted its loss, the steps and the outcome in the incident record, without content or credentials.
