@@ -127,10 +127,11 @@ function codeBlocks(file: string, markdown: string): CodeBlock[] {
 }
 
 /**
- * Who reads a line of a shell block: the operator's shell, bash reading a heredoc (`bash <<'EOF'`),
- * or another program reading a heredoc as data, such as SQL for psql.
+ * Who reads a line of a shell block: the operator's shell, a shell that reads a heredoc as its
+ * script (`bash <<'EOF'`, `sh <<'EOF'`, or a remote shell through `ssh <host> <<'EOF'`), or another
+ * program that reads a heredoc as data, such as SQL for psql.
  */
-type ShellReader = 'shell' | 'bash' | 'data'
+type ShellReader = 'shell' | 'script' | 'data'
 
 interface ShellLine {
   readonly line: number
@@ -148,6 +149,9 @@ interface Heredoc {
   readonly delimiter: string
   readonly reader: ShellReader
 }
+
+/** A command that runs a shell, which then reads the heredoc it is given as its script. */
+const runsShell = /(?:^|[\s;&|(])(?:bash|dash|ksh|sh|ssh|zsh)(?=\s|$)/
 
 /**
  * Scans one line of shell, carrying the open quote, if any, over to the next line. `bare` and
@@ -194,9 +198,9 @@ function scanShell(text: string, state: { quote: string }) {
     }
     const start = /^<<-?\s*(['"]?)([A-Za-z_]\w*)\1/.exec(text.slice(index))
     if (start && text.charAt(index - 1) !== '<' && text.charAt(index + 2) !== '<') {
-      const reader = /(?:^|[\s;&|(])bash\s/.test(bare) ? 'bash' : 'data'
-      opened = { delimiter: start[2] ?? '', reader }
-      bare += ' '.repeat(start[0].length)
+      opened = { delimiter: start[2] ?? '', reader: runsShell.test(bare) ? 'script' : 'data' }
+      // A `<` stays in place of the heredoc, so that `bare` shows what feeds the command's input.
+      bare += `<${' '.repeat(start[0].length - 1)}`
       expanded += ' '.repeat(start[0].length)
       index += start[0].length - 1
       continue
@@ -209,12 +213,12 @@ function scanShell(text: string, state: { quote: string }) {
 
 /**
  * Reads a shell block line by line. The operator's shell reads every line outside a heredoc. A
- * heredoc body is read by bash when the heredoc feeds `bash`, and is data otherwise.
+ * heredoc body is a script when the heredoc feeds a shell, and is data otherwise.
  */
 function shellLines(block: CodeBlock): ShellLine[] {
   const result: ShellLine[] = []
   const outer = { quote: '' }
-  // The open heredocs, innermost last, each with the quote state of the bash that reads it.
+  // The open heredocs, innermost last, each with the quote state of the shell that reads it.
   const heredocs: Array<Heredoc & { readonly state: { quote: string } }> = []
   block.lines.forEach((text, offset) => {
     const line = block.line + offset + 1
@@ -224,7 +228,7 @@ function shellLines(block: CodeBlock): ShellLine[] {
       result.push({ line, text, reader: 'data', bare: '', expanded: '', historyExpansion: false })
       return
     }
-    const reader: ShellReader = heredoc ? 'bash' : 'shell'
+    const reader: ShellReader = heredoc ? 'script' : 'shell'
     const scanned = scanShell(text, heredoc?.state ?? outer)
     result.push({
       line,
@@ -232,7 +236,7 @@ function shellLines(block: CodeBlock): ShellLine[] {
       reader,
       bare: scanned.bare,
       expanded: scanned.expanded,
-      // Bash reading a heredoc is not interactive, so it expands no history.
+      // A shell reading a heredoc is not interactive, so it expands no history.
       historyExpansion: reader === 'shell' && scanned.historyExpansion,
     })
     if (scanned.opened) heredocs.push({ ...scanned.opened, state: { quote: '' } })
@@ -261,11 +265,12 @@ const zshReservedUse = new RegExp(
 
 interface ShellCommand {
   readonly line: number
+  readonly reader: ShellReader
   readonly text: string
   readonly bare: string
 }
 
-/** Joins the lines that a trailing backslash continues, for the shell and for bash heredocs. */
+/** Joins the lines that a trailing backslash continues, for the shell and for heredoc scripts. */
 function shellCommands(lines: readonly ShellLine[]): ShellCommand[] {
   const commands: ShellCommand[] = []
   let current: ShellCommand | undefined
@@ -279,7 +284,7 @@ function shellCommands(lines: readonly ShellLine[]): ShellCommand[] {
     if (entry.reader === 'data') continue
     current = current
       ? { ...current, text: `${current.text} ${entry.text}`, bare: `${current.bare} ${entry.bare}` }
-      : { line: entry.line, text: entry.text, bare: entry.bare }
+      : { line: entry.line, reader: entry.reader, text: entry.text, bare: entry.bare }
     if (!entry.text.trimEnd().endsWith('\\')) {
       commands.push(current)
       current = undefined
@@ -289,10 +294,129 @@ function shellCommands(lines: readonly ShellLine[]): ShellCommand[] {
   return commands
 }
 
+/** A `<` that feeds standard input: a file, `/dev/null`, a heredoc or a here-string. */
+const feedsInput = /(?:^|[^1-9<])<(?!\(|[A-Za-z][\w.-]*>)/
+
+/** The assignments, and words such as `if`, `!` or `sudo`, that come before a command's name. */
+const commandPrefix =
+  /^\s*(?:(?:[A-Za-z_]\w*=\S*|!|if|then|elif|else|do|while|until|time|exec|command|sudo|env|nohup)\s+)*/
+
+/**
+ * What a simple command runs that reads standard input, if anything. Inside a heredoc that a shell
+ * reads as its script, such a command reads the rest of the script instead. The shell then finds
+ * nothing left to run and exits 0, so the steps after it never run, and nothing says so.
+ */
+function inputReader(command: string): string | undefined {
+  if (/^docker\s+exec(?=\s|$)/.test(command)) return 'docker exec'
+  if (/^(?:docker\s+compose|docker-compose)\s(?:.*\s)?exec(?=\s|$)/.test(command)) {
+    return 'docker compose exec'
+  }
+  if (/^docker\s+run\s(?:.*\s)?(?:--interactive|-[A-Za-z]*i[A-Za-z]*)(?=[\s=]|$)/.test(command)) {
+    return 'docker run -i'
+  }
+  const word = /^(?:ssh|read)(?=\s|$)/.exec(command)?.[0]
+  if (word) return word
+  // psql reads its statements from standard input, unless --command or --file names them.
+  const fromInput = /\s(?:--file(?:=|\s+)|-[A-Za-z]*f\s*)-(?=\s|$)/.test(command)
+  const named = /\s(?:--command|--file)(?=[=\s])|\s-[A-Za-z]*[cf]/.test(command)
+  return /^psql(?=\s|$)/.test(command) && (fromInput || !named) ? 'psql' : undefined
+}
+
+interface SimpleCommand {
+  /** Its offsets in `bare`, which are also its offsets in the text. */
+  readonly start: number
+  readonly end: number
+  /** Whether a pipe feeds its standard input. */
+  readonly piped: boolean
+}
+
+/** The simple commands of a shell command, split at lists, pipes, subshells, braces and `$(`. */
+function simpleCommands(bare: string): SimpleCommand[] {
+  const commands: SimpleCommand[] = []
+  let start = 0
+  let piped = false
+  for (const separator of bare.matchAll(/\|\||&&|\|&|\$\(|[;&|(){}`]/g)) {
+    if (bare.slice(start, separator.index).trim()) {
+      commands.push({ start, end: separator.index, piped })
+    }
+    piped = separator[0] === '|' || separator[0] === '|&'
+    start = separator.index + separator[0].length
+  }
+  if (bare.slice(start).trim()) commands.push({ start, end: bare.length, piped })
+  return commands
+}
+
+/** The command substitutions inside double quotes, `"$(…)"`, which `bare` blanks with the quotes. */
+function quotedSubstitutions(text: string): string[] {
+  const bodies: string[] = []
+  let quote = ''
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text.charAt(index)
+    if (char === '\\' && quote !== "'") {
+      index += 1
+    } else if (quote === '"' && text.startsWith('$(', index) && text.charAt(index + 2) !== '(') {
+      let depth = 0
+      let end = index + 1
+      do {
+        if (text.charAt(end) === '(') depth += 1
+        if (text.charAt(end) === ')') depth -= 1
+        end += 1
+      } while (depth > 0 && end < text.length)
+      bodies.push(text.slice(index + 2, end - 1))
+      index = end - 1
+    } else if ((char === '"' || char === "'") && (quote === '' || quote === char)) {
+      quote = quote === char ? '' : char
+    }
+  }
+  return bodies
+}
+
+interface UnfedInput {
+  /** The command that reads standard input, such as `docker compose exec`. */
+  readonly reader: string
+  /** The shell function that the script line calls, when the command runs inside it. */
+  readonly through?: string
+}
+
+/**
+ * The commands of one heredoc script command that read standard input which nothing feeds them:
+ * directly, in a command substitution, or inside a function that the script defined.
+ */
+function unfedInputs(
+  text: string,
+  functions: ReadonlyMap<string, string>,
+  depth = 0,
+): UnfedInput[] {
+  const { bare } = scanShell(text, { quote: '' })
+  const found: UnfedInput[] = []
+  for (const { start, end, piped } of simpleCommands(bare)) {
+    const words = bare.slice(start, end)
+    if (piped || feedsInput.test(words)) continue
+    const command = words.replace(commandPrefix, '')
+    const reader = inputReader(command)
+    if (reader) found.push({ reader })
+    const name = /^[A-Za-z_][\w-]*/.exec(command)?.[0] ?? ''
+    const body = functions.get(name)
+    if (body !== undefined && depth < 5) {
+      const call = text.slice(end - command.length + name.length, end)
+      const expansion = body.replace(/"\$[@*]"|\$[@*]/g, () => call)
+      for (const inner of unfedInputs(expansion, functions, depth + 1)) {
+        found.push({ reader: inner.reader, through: name })
+      }
+    }
+  }
+  for (const inner of quotedSubstitutions(text)) {
+    found.push(...unfedInputs(inner, functions, depth + 1))
+  }
+  return found
+}
+
 /**
  * Each way a runbook's pasted shell blocks fail in the operator's shell; empty when none do.
  * The operator may paste into sh, bash or zsh, so a block must work in all three, or run its
- * bash-only lines under bash. `exists` says whether a repository-relative file exists.
+ * bash-only lines under bash. In a heredoc that a shell reads as its script, every command that
+ * reads standard input must have it redirected or fed. `exists` says whether a
+ * repository-relative file exists.
  */
 function shellProblems(blocks: readonly CodeBlock[], exists: (file: string) => boolean): string[] {
   const problems: string[] = []
@@ -334,6 +458,31 @@ function shellProblems(blocks: readonly CodeBlock[], exists: (file: string) => b
         if (!/^[/-]/.test(file) && !exists(file)) {
           problems.push(`${where} passes psql a missing file: ${file}`)
         }
+      }
+    }
+    // Shell functions that the block's heredoc scripts define, by name, with their bodies.
+    const functions = new Map<string, string>()
+    let definition: { readonly name: string; readonly body: string[] } | undefined
+    for (const command of shellCommands(lines).filter(({ reader }) => reader === 'script')) {
+      const oneLine = /^\s*([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{(.*)\}\s*$/.exec(command.text)
+      const opening = /^\s*([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{\s*$/.exec(command.text)
+      if (definition) {
+        if (command.text.trim() === '}') {
+          functions.set(definition.name, definition.body.join('; '))
+          definition = undefined
+        } else {
+          definition.body.push(command.text)
+        }
+      } else if (oneLine) {
+        functions.set(oneLine[1] ?? '', (oneLine[2] ?? '').trim().replace(/;$/, ''))
+      } else if (opening) {
+        definition = { name: opening[1] ?? '', body: [] }
+      } else {
+        const unfed = unfedInputs(command.text, functions).map(
+          ({ reader, through }) =>
+            `${block.file}:${command.line} runs ${reader}${through ? ` through ${through}` : ''}, which takes the rest of the heredoc as its input`,
+        )
+        problems.push(...new Set(unfed))
       }
     }
   }
@@ -438,7 +587,7 @@ describe('migration rollback runbook', () => {
 })
 
 describe('runbook shell blocks', () => {
-  it('run under sh, bash and zsh, and stop psql scripts at the first error', async () => {
+  it('run under sh, bash and zsh, stop psql at the first error and keep heredoc scripts whole', async () => {
     const blocks = await runbookBlocks()
     // Guard against an empty or wrong scan root.
     expect(new Set(blocks.map(({ file }) => file))).toEqual(
@@ -521,29 +670,84 @@ describe('runbook shell blocks', () => {
   })
 
   it('reports psql scripts without ON_ERROR_STOP and missing files', () => {
-    const present = 'docs/deployment/runbooks/write-fence/check.sql'
+    const present = 'packages/web/migrations/0010_subscriber_privacy_events.down.sql'
     const document = [
       '```sh',
-      'psql --no-psqlrc --file=docs/deployment/runbooks/write-fence/missing.sql',
+      'psql --no-psqlrc --file=docs/deployment/runbooks/missing.sql',
       'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --single-transaction \\',
       `  --file=${present}`,
       'psql --no-psqlrc --command="SELECT 1"',
-      'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --file="$exit_dir/magazine-old-fence.sql"',
+      'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --file="$incident_dir/repair.sql"',
       'psql --no-psqlrc --variable=ON_ERROR_STOP=1 --file=packages/web/migrations/<id>.down.sql',
       // The --file here is docker compose's, not psql's.
       'docker compose --file packages/web/tests/content/docker-compose.yml exec postgres \\',
       '  psql --command="SELECT 1" | sort',
       "bash -euo pipefail <<'EOF'",
-      'psql --no-psqlrc --single-transaction --file=/absolute/private/exit/unfence.sql',
+      'psql --no-psqlrc --single-transaction --file=/absolute/private/incident/repair.sql',
       'EOF',
       '```',
     ].join('\n')
     expect(shellProblems(codeBlocks('synthetic.md', document), (file) => file === present)).toEqual(
       [
         'synthetic.md:2 runs psql on a script without ON_ERROR_STOP=1',
-        'synthetic.md:2 passes psql a missing file: docs/deployment/runbooks/write-fence/missing.sql',
+        'synthetic.md:2 passes psql a missing file: docs/deployment/runbooks/missing.sql',
         'synthetic.md:11 runs psql on a script without ON_ERROR_STOP=1',
       ],
     )
+  })
+
+  it('reports a command that takes the rest of a heredoc script as its input', () => {
+    const document = [
+      '```sh',
+      "bash -euo pipefail <<'EOF'",
+      'docker compose --file compose.yml exec -T postgres psql --command="SELECT 1"',
+      'docker compose --file compose.yml exec -T postgres psql --command="SELECT 1" < /dev/null',
+      'docker exec rehearsal-postgres pg_isready',
+      'docker run --rm -it alpine true',
+      'docker run --rm alpine true',
+      'ssh backup-host true',
+      'ssh backup-host true < /dev/null',
+      'psql --dbname=service=magazine-new',
+      'psql --dbname=service=magazine-new --command="SELECT 1"',
+      'psql --dbname=service=magazine-new --variable=ON_ERROR_STOP=1 --file=- < check.sql',
+      "psql --dbname=service=magazine-new --variable=ON_ERROR_STOP=1 --file=- <<'SQL'",
+      'SELECT 1;',
+      'SQL',
+      'sort check.sql | psql --dbname=service=magazine-new --variable=ON_ERROR_STOP=1 --file=-',
+      `test "$(docker compose exec -T postgres psql --tuples-only --command='SELECT 1')" = 1`,
+      'read -r answer',
+      'read -r answer < /dev/null',
+      'fixture() { docker compose --file compose.yml --project-name rehearsal "$@"; }',
+      'fixture exec -T postgres pg_isready',
+      'fixture exec -T postgres pg_isready < /dev/null',
+      'fixture down --volumes',
+      'sql() {',
+      '  fixture exec -T postgres psql --username=task42 "$@"',
+      '}',
+      'sql --command="SELECT 1"',
+      'sql --variable=ON_ERROR_STOP=1 --file=- < check.sql',
+      'echo "every check ran"',
+      'EOF',
+      '```',
+      '',
+      '```sh',
+      "ssh backup-host sh <<'EOF'",
+      'read -r answer',
+      'EOF',
+      '```',
+    ].join('\n')
+    const takes = 'which takes the rest of the heredoc as its input'
+    expect(shellProblems(codeBlocks('synthetic.md', document), () => true)).toEqual([
+      `synthetic.md:3 runs docker compose exec, ${takes}`,
+      `synthetic.md:5 runs docker exec, ${takes}`,
+      `synthetic.md:6 runs docker run -i, ${takes}`,
+      `synthetic.md:8 runs ssh, ${takes}`,
+      `synthetic.md:10 runs psql, ${takes}`,
+      `synthetic.md:17 runs docker compose exec, ${takes}`,
+      `synthetic.md:18 runs read, ${takes}`,
+      `synthetic.md:21 runs docker compose exec through fixture, ${takes}`,
+      `synthetic.md:27 runs docker compose exec through sql, ${takes}`,
+      `synthetic.md:35 runs read, ${takes}`,
+    ])
   })
 })
