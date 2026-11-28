@@ -1471,3 +1471,113 @@ describe('restore inventory', () => {
     ])
   })
 })
+
+/** The script that the provider-exit media check feeds to bash: its heredoc body. */
+async function mediaCheckScript(): Promise<string> {
+  const exit = await readFile(providerExitPath, 'utf8')
+  const block = codeBlocks('provider-exit.md', exit).find(({ lines }) =>
+    lines.some((line) => line.includes('media check passed')),
+  )
+  if (!block) throw new Error('provider-exit.md has no media check block')
+  const start = block.lines.findIndex((line) => line.endsWith("<<'EOF'"))
+  const end = block.lines.lastIndexOf('EOF')
+  if (start === -1 || end <= start) throw new Error('the media check block has no heredoc script')
+  return `${block.lines.slice(start + 1, end).join('\n')}\n`
+}
+
+/**
+ * Stand-ins for psql and rclone. psql prints $STAND_IN/expected, or the number of its lines for the
+ * count query; rclone prints $STAND_IN/<bucket name after the colon>. A run with HOLD set waits in
+ * its count query, after both lists are written, until $STAND_IN/hold is gone, and leaves
+ * $STAND_IN/held, so that a test can run another check in between.
+ */
+const mediaStandIns = [
+  'psql() {',
+  '  case "$*" in',
+  '    *"count(*)"*)',
+  '      if [ -n "${HOLD:-}" ]; then',
+  '        : > "$STAND_IN/held"',
+  '        for _ in $(seq 200); do [ -e "$STAND_IN/hold" ] || break; sleep 0.02; done',
+  '      fi',
+  '      wc -l < "$STAND_IN/expected" | tr -d " " ;;',
+  '    *) cat "$STAND_IN/expected" ;;',
+  '  esac',
+  '}',
+  'rclone() { cat "$STAND_IN/${4#*:}"; }',
+  'export -f psql rclone',
+  'exec bash -euo pipefail "$0" "$1" "$2"',
+].join('\n')
+
+interface MediaRun {
+  readonly status: number | null
+  readonly stdout: string
+}
+
+/** Runs the media check `script` on `privateDir` and `bucket`, with the stand-ins of `standIn`. */
+async function startMediaCheck(
+  script: string,
+  standIn: string,
+  privateDir: string,
+  bucket: string,
+  hold: boolean,
+): Promise<MediaRun> {
+  const file = path.join(standIn, `check-${randomBytes(4).toString('hex')}.sh`)
+  await writeFile(file, script)
+  const child = spawn('bash', ['-c', mediaStandIns, file, privateDir, bucket], {
+    env: { ...process.env, STAND_IN: standIn, ...(hold ? { HOLD: '1' } : {}) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stdout = ''
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    stdout += chunk
+  })
+  child.stderr.resume()
+  const status = await new Promise<number | null>((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', resolve)
+  })
+  return { status, stdout }
+}
+
+describe('media check', () => {
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex')
+  const original = (key: string) => `${sha(key)}  ${key}`
+
+  it('keeps an incomplete bucket failing while a check of a complete bucket runs in the same directory', async () => {
+    const script = await mediaCheckScript()
+    const root = await mkdtemp(path.join(tmpdir(), 'media-check-'))
+    try {
+      const standIn = path.join(root, 'stand-in')
+      const privateDir = path.join(root, 'private')
+      await mkdir(standIn)
+      await mkdir(privateDir)
+      const expected = ['originals/a.jpg', 'originals/b.jpg'].map(original)
+      await writeFile(path.join(standIn, 'expected'), `${expected.join('\n')}\n`)
+      await writeFile(path.join(standIn, 'complete'), `${expected.join('\n')}\n`)
+      await writeFile(path.join(standIn, 'incomplete'), `${expected[0]}\n`)
+
+      const alone = await startMediaCheck(script, standIn, privateDir, 'new:incomplete', false)
+      expect(alone.status).not.toBe(0)
+      expect(alone.stdout).not.toContain('media check passed')
+
+      await writeFile(path.join(standIn, 'hold'), '')
+      const held = startMediaCheck(script, standIn, privateDir, 'new:incomplete', true)
+      await waitForFile(path.join(standIn, 'held'))
+      const other = await startMediaCheck(script, standIn, privateDir, 'new:complete', false)
+      expect(other.status).toBe(0)
+      expect(other.stdout).toContain('media check passed: 2 originals')
+      await rm(path.join(standIn, 'hold'))
+      const first = await held
+
+      expect(first.status).not.toBe(0)
+      expect(first.stdout).not.toContain('media check passed')
+      const directories = [first.stdout, other.stdout].map(
+        (out) => /^media check files: (.+)$/m.exec(out)?.[1],
+      )
+      expect(directories.every((directory) => directory?.startsWith(`${privateDir}/`))).toBe(true)
+      expect(directories[0]).not.toBe(directories[1])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})

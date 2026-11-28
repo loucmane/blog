@@ -346,11 +346,14 @@ Originals are immutable: a key never receives new bytes. You can therefore copy 
 rclone copy --immutable --checksum "$old_bucket" "$new_bucket"
 ```
 
-Then check every original against the SHA-256 that the application recorded when it stored it. Paste the block as it is, whatever your shell. It takes the directory and the bucket from the variables above as its two arguments, and stops at once when either is empty. It runs the check under Bash, because `set -o pipefail` is a Bash option, and `/bin/sh` on Debian and Ubuntu refuses it. The check stops at the first failed command, so a failed `psql` or `rclone` cannot leave an empty list that passes. It also compares the number of listed originals with the database's own count:
+Then check every original against the SHA-256 that the application recorded when it stored it. Paste the block as it is, whatever your shell. It takes the directory and the bucket from the variables above as its two arguments, and stops at once when either is empty. It runs the check under Bash, because `set -o pipefail` is a Bash option, and `/bin/sh` on Debian and Ubuntu refuses it. The check stops at the first failed command, so a failed `psql` or `rclone` cannot leave an empty list that passes. It also compares the number of listed originals with the database's own count. Each run writes its files into a new directory of its own under the private directory, created with `mkdir` that fails if the directory exists, so a second check running at the same time cannot replace this run's files:
 
 ```sh
 bash -euo pipefail -s -- "$private_dir" "$new_bucket" <<'EOF'
-cd "${1:?set private_dir first}"
+run="${1:?set private_dir first}/media-check-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+mkdir -- "$run"
+cd "$run"
+echo "media check files: $run"
 psql --dbname=service=magazine-new --no-psqlrc --variable=ON_ERROR_STOP=1 --tuples-only --no-align \
   --field-separator='  ' --command='SELECT original_sha256, original_key FROM media_assets' \
   | LC_ALL=C sort > expected.sha256
@@ -364,7 +367,7 @@ echo "media check passed: $originals originals"
 EOF
 ```
 
-**Pass:** the block prints `media check passed` with the number of originals. Without that line the check failed: a command failed, the list does not match the database's count, or `missing.sha256` lists originals that are missing from the new bucket or have another checksum there. Lines only in `copied.sha256` are renditions or unreferenced objects. Renditions can be rebuilt, and unreferenced objects need review before deletion. The files contain object keys: keep them private and delete them after acceptance.
+**Pass:** the block prints `media check passed` with the number of originals. Without that line the check failed: a command failed, the list does not match the database's count, or `missing.sha256`, in the directory the block printed first, lists originals that are missing from the new bucket or have another checksum there. Lines only in `copied.sha256` are renditions or unreferenced objects. Renditions can be rebuilt, and unreferenced objects need review before deletion. The files contain object keys: keep them private and delete them after acceptance.
 
 ## 10. Start and check the new provider, closed to the public
 
