@@ -443,6 +443,9 @@ A provider exit uses the same restore contract:
 - validate owner and reader smoke paths before DNS cutover;
 - retain the prior provider read-only until verification and approved decommissioning.
 
+Follow the [provider-exit runbook](runbooks/provider-exit.md) for the order of steps, the point of
+no return, DNS, cache and scheduled jobs.
+
 ## Evidence Retention
 
 Record backup identity, timestamps, checksums, tool versions, restore environment, verification results, RPO/RTO measurements, failures, and follow-up tasks. Do not store backup payloads or sensitive logs in the repository.

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -17,6 +17,7 @@ const migrationDirectory = path.join(webRoot, 'migrations')
 const runbookDirectory = path.join(repositoryRoot, 'docs/deployment/runbooks')
 const runbookPath = path.join(runbookDirectory, 'migration-rollback.md')
 const providerExitPath = path.join(runbookDirectory, 'provider-exit.md')
+const deploymentPath = path.join(runbookDirectory, 'deployment.md')
 const inventoryScript = path.join(runbookDirectory, 'restore-inventory.sh')
 const decisions = ['Roll back', 'Forward-repair', 'Restore'] as const
 
@@ -610,15 +611,46 @@ function liveSourceCommand(exit: string): { script: string; file: string } | und
 }
 
 /**
- * Runs Node with `args` and standard input closed, and collects what it prints. NODE_OPTIONS is
- * cleared, so that only the command's own output counts.
+ * The command of provider-exit step 10 item 5 that reads the paused backup job's effective
+ * configuration: its source file and the DATABASE_URL it records its runs with.
+ */
+function effectiveConfigurationCommand(exit: string): { script: string; file: string } | undefined {
+  const check = markdownSection(exit, '10. Start and check the new provider, closed to the public')
+  const match = /^ {3}node --input-type=module -e '([^']+)' (\S+)$/m.exec(check ?? '')
+  return match ? { script: match[1] ?? '', file: match[2] ?? '' } : undefined
+}
+
+/** The deployment preflight's command that prints the backup source's database. */
+function preflightSourceScript(deployment: string): string | undefined {
+  return /^ {2}--eval "([^"]+)" \\$/m.exec(deployment)?.[1]
+}
+
+/**
+ * Runs Node with `args`, and collects what it prints. Standard input is closed, or reads the file
+ * `input`. NODE_OPTIONS and DATABASE_URL are cleared, so that only the command's own output
+ * counts and only `env` gives it a database; an `env` value of undefined removes that variable.
  */
 async function runNode(
   args: readonly string[],
+  { input, env = {} }: { input?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const environment: Record<string, string | undefined> = {
+    ...process.env,
+    NODE_OPTIONS: '',
+    DATABASE_URL: undefined,
+    ...env,
+  }
+  for (const [name, value] of Object.entries(environment)) {
+    if (value === undefined) Reflect.deleteProperty(environment, name)
+  }
+  const stdin = input === undefined ? undefined : await open(input, 'r')
   const child = spawn(process.execPath, args, {
-    env: { ...process.env, NODE_OPTIONS: '' },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    env: environment,
+    stdio: [stdin?.fd ?? 'ignore', 'pipe', 'pipe'],
+  })
+  // The child holds its own copy of the descriptor once it has started.
+  child.on('spawn', () => {
+    void stdin?.close()
   })
   let stdout = ''
   let stderr = ''
@@ -1202,6 +1234,116 @@ describe('the scheduled backup in the provider exit and the restore', () => {
       )
       for (const file of [path.join(root, 'none'), truncated, hostless]) {
         expect(await runNode(['--input-type=module', '-e', script, file])).toEqual(refused)
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('checks the paused job’s source and recording database before it resumes, without printing a credential', async () => {
+    const command = effectiveConfigurationCommand(await readFile(providerExitPath, 'utf8'))
+    expect(command?.file).toBe('/absolute/private/backup-source-new.json')
+    const script = command?.script ?? ''
+    const root = await mkdtemp(path.join(tmpdir(), 'effective-backup-'))
+    try {
+      // The credentials exist only in this run.
+      const password = randomBytes(16).toString('base64url')
+      const recordingPassword = randomBytes(16).toString('base64url')
+      const secretAccessKey = randomBytes(16).toString('base64url')
+      const objects = {
+        endpoint: 'https://objects.new.example.test',
+        bucket: 'magazine-originals',
+        region: 'auto',
+        accessKeyId: 'fixture',
+        secretAccessKey,
+      }
+      const source = path.join(root, 'backup-source-new.json')
+      await writeFile(
+        source,
+        JSON.stringify({
+          databaseUrl: `postgresql://backup:${password}@db.new.example.test:5432/magazine?sslmode=verify-full`,
+          objects,
+        }),
+      )
+      const recording = `postgresql://app:${recordingPassword}@db.new.example.test:5432/magazine?sslmode=verify-full`
+      const run = (file: string, databaseUrl: string | undefined) =>
+        runNode(['--input-type=module', '-e', script, file], {
+          env: { DATABASE_URL: databaseUrl },
+        })
+      expect(await run(source, recording)).toEqual({
+        status: 0,
+        stdout:
+          'db.new.example.test:5432/magazine https://objects.new.example.test magazine-originals records in db.new.example.test:5432/magazine\n',
+        stderr: '',
+      })
+      // A job still recording in the old database shows it.
+      expect(
+        (await run(source, 'postgresql://app:x@db.old.example.test/magazine')).stdout,
+      ).toContain('records in db.old.example.test/magazine')
+      // No recording database, a malformed one, a hostless one, a file that is not JSON and a
+      // missing file each print a fixed line and nothing of what the file or the URL holds.
+      const refused = {
+        status: 1,
+        stdout: '',
+        stderr: 'no source database, bucket and recording database to read\n',
+      }
+      const truncated = path.join(root, 'truncated.json')
+      await writeFile(truncated, `{"databaseUrl": "postgresql://backup:${password}@db.new`)
+      for (const [file, databaseUrl] of [
+        [source, undefined],
+        [source, `postgresql://app:${recordingPassword}@[db.new.example.test/magazine`],
+        [source, `postgresql:/app:${recordingPassword}@db.new.example.test/magazine`],
+        [truncated, recording],
+        [path.join(root, 'none'), recording],
+      ] as const) {
+        const result = await run(file, databaseUrl)
+        expect(result).toEqual(refused)
+        expect(JSON.stringify(result)).not.toContain(recordingPassword)
+        expect(JSON.stringify(result)).not.toContain(password)
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('prints only the backup source’s database in the deployment preflight, and a fixed line for a malformed file', async () => {
+    const script = preflightSourceScript(await readFile(deploymentPath, 'utf8'))
+    expect(script).toBeDefined()
+    const root = await mkdtemp(path.join(tmpdir(), 'preflight-source-'))
+    try {
+      // The marker exists only in this run; a malformed URL must not carry it into the output.
+      const password = `synthetic-password-${randomBytes(12).toString('base64url')}`
+      const write = async (name: string, contents: string) => {
+        const file = path.join(root, name)
+        await writeFile(file, contents)
+        return file
+      }
+      const run = (input: string) =>
+        runNode(['--input-type=module', '--eval', script ?? ''], { input })
+      const good = await write(
+        'good.json',
+        JSON.stringify({
+          databaseUrl: `postgresql://backup:${password}@db.example.test:5432/magazine?sslmode=verify-full`,
+        }),
+      )
+      expect(await run(good)).toEqual({
+        status: 0,
+        stdout: 'db.example.test:5432/magazine\n',
+        stderr: '',
+      })
+      const refused = { status: 1, stdout: '', stderr: 'no database to read in this file\n' }
+      const malformed = [
+        `{"databaseUrl": "postgresql://backup:${password}@[db.example.test/magazine"}`,
+        `{"databaseUrl": "postgresql:/backup:${password}@db.example.test/magazine"}`,
+        `{"databaseUrl": "postgresql://backup:${password}@db.example.test/magazine/extra"}`,
+        `{"databaseUrl": "https://backup:${password}@db.example.test/magazine"}`,
+        `{"databaseUrl": "postgresql://backup:${password}@db.example`,
+        '{}',
+      ]
+      for (const [index, contents] of malformed.entries()) {
+        const result = await run(await write(`malformed-${String(index)}.json`, contents))
+        expect(result).toEqual(refused)
+        expect(JSON.stringify(result)).not.toContain(password)
       }
     } finally {
       await rm(root, { recursive: true, force: true })

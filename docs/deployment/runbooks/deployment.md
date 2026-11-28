@@ -92,11 +92,11 @@ Then confirm that the application and the backup use that same database. The fir
 docker run --rm --read-only --network magazine \
   --env-file /secure/path/application.env "$image" node scripts/migrate.mjs
 node --input-type=module \
-  --eval "import { readFileSync } from 'node:fs'; const { host, pathname } = new URL(JSON.parse(readFileSync(0, 'utf8')).databaseUrl); console.log(host + pathname)" \
+  --eval "import { readFileSync } from 'node:fs'; try { const database = new URL(JSON.parse(readFileSync(0, 'utf8')).databaseUrl); if (['postgres:', 'postgresql:'].includes(database.protocol) && database.hostname && database.pathname.length > 1 && database.pathname.indexOf('/', 1) < 0) console.log(database.host + database.pathname); else throw new Error() } catch { console.error('no database to read in this file'); process.exitCode = 1 }" \
   < /absolute/private/backup-source.json
 ```
 
-**Pass:** the dry run prints the same `Target:` line and pending list as the migration's, and the second command prints that host, port and database as `<host>:<port>/<database>` (no port means 5432). Stop on any difference: the migration, the application or the backup would act on another database.
+**Pass:** the dry run prints the same `Target:` line and pending list as the migration's, and the second command prints that host, port and database as `<host>:<port>/<database>` (no port means 5432). Stop on any difference: the migration, the application or the backup would act on another database. When the file cannot be read, is not JSON or holds no database URL with a host and a database name, the second command prints only `no database to read in this file` and exits 1, never what the file holds: correct the file and check again.
 
 **A new, empty database.** When the dry run lists every reviewed migration as pending, the database has no migration ledger yet, and there is nothing to back up: `backup:create` refuses a database without one. Check that the database really is empty before the first apply, with PostgreSQL 18 `psql` connected as the migration role:
 
