@@ -603,23 +603,51 @@ function rehearsalProblems(exit: string): string[] {
     )
 }
 
-/** The command of provider-exit step 4 that reads the live backup job's source file. */
-function liveSourceCommand(exit: string): { script: string; file: string } | undefined {
+/**
+ * The command of provider-exit step 4 that compares the live backup job's source file with the
+ * expected targets: its script, the file and the three expected values as placeholders.
+ */
+function liveSourceCommand(
+  exit: string,
+): { script: string; file: string; expected: string[] } | undefined {
   const rehearsal = markdownSection(exit, '4. Rehearse the move') ?? ''
-  const match = /^node --input-type=module -e '([^']+)' (\S+)$/m.exec(rehearsal)
-  return match ? { script: match[1] ?? '', file: match[2] ?? '' } : undefined
+  const match = /^node --input-type=module -e '([^']+)' (\S+) '([^']+)' '([^']+)' '([^']+)'$/m.exec(
+    rehearsal,
+  )
+  return match
+    ? {
+        script: match[1] ?? '',
+        file: match[2] ?? '',
+        expected: [match[3] ?? '', match[4] ?? '', match[5] ?? ''],
+      }
+    : undefined
+}
+
+/** The shell command that starts on a line beginning with `start`, its continuations joined. */
+function continuedCommand(markdown: string, start: string): string | undefined {
+  const lines = markdown.split('\n')
+  const first = lines.findIndex((line) => line.trimStart().startsWith(start))
+  if (first < 0) return undefined
+  const parts: string[] = []
+  for (const line of lines.slice(first)) {
+    const trimmed = line.trim()
+    parts.push(trimmed.replace(/\s*\\$/, ''))
+    if (!trimmed.endsWith('\\')) break
+  }
+  return parts.join(' ')
 }
 
 /**
  * The command of provider-exit step 10 item 5 that checks the paused backup job's effective
- * configuration: `backup:check` with the job's staging directory and source file.
+ * configuration: `backup:check` with the job's staging directory, the expected targets and its
+ * source file.
  */
 function effectiveConfigurationCommand(exit: string): string | undefined {
   const check = markdownSection(exit, '10. Start and check the new provider, closed to the public')
-  return /^ {3}(corepack pnpm --filter web backup:check .+)$/m.exec(check ?? '')?.[1]
+  return continuedCommand(check ?? '', 'corepack pnpm --filter web backup:check ')
 }
 
-/** The deployment preflight's command that prints the backup source's database. */
+/** The deployment preflight's command that compares the backup source's database. */
 function preflightSourceScript(deployment: string): string | undefined {
   return /^ {2}--eval "([^"]+)" \\$/m.exec(deployment)?.[1]
 }
@@ -1179,15 +1207,22 @@ describe('the scheduled backup in the provider exit and the restore', () => {
     ])
   })
 
-  it('checks the live backup job at the end of the rehearsal without printing a credential', async () => {
+  it('compares the live backup job at the end of the rehearsal without printing a value', async () => {
     const command = liveSourceCommand(await readFile(providerExitPath, 'utf8'))
     expect(command?.file).toBe('/absolute/private/backup-source.json')
+    expect(command?.expected).toEqual([
+      '<old-host>:<port>/<old-database>',
+      '<old-endpoint-origin>',
+      '<old-bucket>',
+    ])
     const script = command?.script ?? ''
     const root = await mkdtemp(path.join(tmpdir(), 'live-backup-source-'))
     try {
-      // The credentials exist only in this run.
+      // The credentials exist only in this run. The hexadecimal one has the shape of a bucket and a
+      // database name, so only never printing a value from the file keeps it out of the output.
       const password = randomBytes(16).toString('base64url')
       const secretAccessKey = randomBytes(16).toString('base64url')
+      const hexCredential = randomBytes(20).toString('hex')
       const objects = {
         endpoint: 'https://objects.old.example.test',
         bucket: 'magazine-originals',
@@ -1195,58 +1230,96 @@ describe('the scheduled backup in the provider exit and the restore', () => {
         accessKeyId: 'fixture',
         secretAccessKey,
       }
-      const source = path.join(root, 'backup-source.json')
-      await writeFile(
-        source,
-        JSON.stringify({
-          databaseUrl: `postgresql://backup:${password}@db.old.example.test:5432/magazine?sslmode=verify-full`,
-          objects,
-        }),
-      )
-      expect(await runNode(['--input-type=module', '-e', script, source])).toEqual({
+      const write = async (name: string, contents: unknown) => {
+        const file = path.join(root, name)
+        await writeFile(file, typeof contents === 'string' ? contents : JSON.stringify(contents))
+        return file
+      }
+      const source = await write('backup-source.json', {
+        databaseUrl: `postgresql://backup:${password}@db.old.example.test:5432/magazine?sslmode=verify-full`,
+        objects,
+      })
+      const expected = [
+        'DB.old.example.test/magazine',
+        'https://objects.old.example.test',
+        'magazine-originals',
+      ]
+      const run = (file: string, targets = expected) =>
+        runNode(['--input-type=module', '-e', script, file, ...targets])
+      // No port means 5432, and a host compares without case.
+      expect(await run(source)).toEqual({
         status: 0,
-        stdout:
-          'db.old.example.test:5432/magazine https://objects.old.example.test magazine-originals\n',
+        stdout: 'the file names the expected database and bucket\n',
         stderr: '',
       })
-      // A missing file, a file that is not JSON, and a URL that backup:create refuses each print a
-      // fixed line and nothing of what the file holds. With one slash, the URL has no host, and its
-      // path would hold the password.
+      // A difference is named by its field, never by its value.
+      const pasted = await write('pasted.json', {
+        databaseUrl: `postgresql://backup:${password}@db.old.example.test/${hexCredential}`,
+        objects: { ...objects, bucket: hexCredential },
+      })
+      expect(await run(pasted)).toEqual({
+        status: 1,
+        stdout: '',
+        stderr: 'the file names a different database, bucket\n',
+      })
+      expect(
+        await run(source, [
+          'db.new.example.test/magazine',
+          'https://objects.new.example.test',
+          'magazine-originals',
+        ]),
+      ).toEqual({
+        status: 1,
+        stdout: '',
+        stderr: 'the file names a different database, endpoint\n',
+      })
+      // A missing file, a file that is not JSON, a URL that backup:create refuses and a missing
+      // expectation each print a fixed line. With one slash, the URL has no host, and its path would
+      // hold the password.
       const refused = {
         status: 1,
         stdout: '',
-        stderr: 'no database and bucket to read in this file\n',
+        stderr: 'no database and bucket to compare in this file\n',
       }
-      const truncated = path.join(root, 'truncated.json')
-      await writeFile(truncated, `{"databaseUrl": "postgresql://backup:${password}@db.old`)
-      const hostless = path.join(root, 'hostless.json')
-      await writeFile(
-        hostless,
-        JSON.stringify({
-          databaseUrl: `postgresql:/backup:${password}@db.old.example.test/magazine`,
-          objects,
-        }),
+      const truncated = await write(
+        'truncated.json',
+        `{"databaseUrl": "postgresql://backup:${password}@db.old`,
       )
+      const hostless = await write('hostless.json', {
+        databaseUrl: `postgresql:/backup:${password}@db.old.example.test/magazine`,
+        objects,
+      })
       for (const file of [path.join(root, 'none'), truncated, hostless]) {
-        expect(await runNode(['--input-type=module', '-e', script, file])).toEqual(refused)
+        expect(await run(file)).toEqual(refused)
       }
+      expect(await run(source, [])).toEqual(refused)
     } finally {
       await rm(root, { recursive: true, force: true })
     }
   })
 
-  it('checks the paused job with backup:check, which is the job’s own command with check in place of create', async () => {
+  it('checks the paused job with backup:check, which is the job’s own command with the expected targets', async () => {
     const [exit, manifest] = await Promise.all([
       readFile(providerExitPath, 'utf8'),
       readFile(path.join(webRoot, 'package.json'), 'utf8'),
     ])
-    const command = effectiveConfigurationCommand(exit)
-    const create = /^ {3}(corepack pnpm --filter web backup:create .+)$/m.exec(
+    const create = /^ {3}corepack pnpm --filter web backup:create (--directory \S+) (< \S+)$/m.exec(
       markdownSection(exit, '13. Accept and decommission') ?? '',
-    )?.[1]
-    expect(create).toBeDefined()
-    expect(command).toBe(create?.replace('backup:create', 'backup:check'))
-    // The check is the command's own, which applies the backup's rules (scripts/backup.test.mjs).
+    )
+    expect(create).not.toBeNull()
+    // The same directory and source file as the job's create, and the flags in the order that
+    // scripts/backup.mjs requires; that command applies the backup's rules (backup.test.mjs).
+    expect(effectiveConfigurationCommand(exit)).toBe(
+      [
+        'corepack pnpm --filter web backup:check',
+        create?.[1],
+        "--source '<new-host>:<port>/<new-database>'",
+        "--endpoint '<new-endpoint-origin>'",
+        "--bucket '<new-bucket>'",
+        "--records-in '<new-host>:<port>/<new-database>'",
+        create?.[2],
+      ].join(' '),
+    )
     const scripts = (JSON.parse(manifest) as { scripts: Record<string, string> }).scripts
     expect(scripts['backup:check']).toBe('node scripts/backup.mjs check')
     expect(
@@ -1254,32 +1327,50 @@ describe('the scheduled backup in the provider exit and the restore', () => {
     ).not.toContain('node --input-type=module')
   })
 
-  it('prints only the backup source’s database in the deployment preflight, and a fixed line for a malformed file', async () => {
+  it('compares only the backup source’s database in the deployment preflight, and prints no value from the file', async () => {
     const script = preflightSourceScript(await readFile(deploymentPath, 'utf8'))
     expect(script).toBeDefined()
+    expect(await readFile(deploymentPath, 'utf8')).toContain(
+      "  '<host>:<port>/<database>' < /absolute/private/backup-source.json\n",
+    )
     const root = await mkdtemp(path.join(tmpdir(), 'preflight-source-'))
     try {
-      // The marker exists only in this run; a malformed URL must not carry it into the output.
+      // The markers exist only in this run. The hexadecimal one has the shape of a database name.
       const password = `synthetic-password-${randomBytes(12).toString('base64url')}`
+      const hexCredential = randomBytes(20).toString('hex')
       const write = async (name: string, contents: string) => {
         const file = path.join(root, name)
         await writeFile(file, contents)
         return file
       }
-      const run = (input: string) =>
-        runNode(['--input-type=module', '--eval', script ?? ''], { input })
+      const run = (input: string, expected = 'DB.example.test/magazine') =>
+        runNode(['--input-type=module', '--eval', script ?? '', expected], { input })
       const good = await write(
         'good.json',
         JSON.stringify({
           databaseUrl: `postgresql://backup:${password}@db.example.test:5432/magazine?sslmode=verify-full`,
         }),
       )
+      // No port means 5432, and a host compares without case.
       expect(await run(good)).toEqual({
         status: 0,
-        stdout: 'db.example.test:5432/magazine\n',
+        stdout: 'the backup source names the expected database\n',
         stderr: '',
       })
-      const refused = { status: 1, stdout: '', stderr: 'no database to read in this file\n' }
+      const different = {
+        status: 1,
+        stdout: '',
+        stderr: 'the backup source names a different database\n',
+      }
+      expect(await run(good, 'db.example.test:5433/magazine')).toEqual(different)
+      const pasted = await write(
+        'pasted.json',
+        JSON.stringify({
+          databaseUrl: `postgresql://backup:${password}@db.example.test:5432/${hexCredential}`,
+        }),
+      )
+      expect(await run(pasted)).toEqual(different)
+      const refused = { status: 1, stdout: '', stderr: 'no database to compare in this file\n' }
       const malformed = [
         `{"databaseUrl": "postgresql://backup:${password}@[db.example.test/magazine"}`,
         `{"databaseUrl": "postgresql:/backup:${password}@db.example.test/magazine"}`,
@@ -1291,7 +1382,11 @@ describe('the scheduled backup in the provider exit and the restore', () => {
       for (const [index, contents] of malformed.entries()) {
         const result = await run(await write(`malformed-${String(index)}.json`, contents))
         expect(result).toEqual(refused)
+      }
+      expect(await run(good, '')).toEqual(refused)
+      for (const result of [await run(good), await run(pasted)]) {
         expect(JSON.stringify(result)).not.toContain(password)
+        expect(JSON.stringify(result)).not.toContain(hexCredential)
       }
     } finally {
       await rm(root, { recursive: true, force: true })

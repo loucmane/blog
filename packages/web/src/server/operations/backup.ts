@@ -115,43 +115,63 @@ export function backupSource(configuration: unknown): {
   return { databaseUrl: backupDatabaseUrl(parsed.data.databaseUrl), objects }
 }
 
+/** The targets an operator expects a backup run to act on, from the move or incident record. */
+export interface ExpectedBackupTargets {
+  /** The source database as `<host>:<port>/<database>`; no port means 5432. */
+  source: string
+  /** The object store's endpoint origin, such as `https://objects.example.com`. */
+  endpoint: string
+  bucket: string
+  /** The database that `DATABASE_URL` records runs in, as `<host>:<port>/<database>`. */
+  recordsIn: string
+}
+
+export const backupTargetFields = ['source', 'endpoint', 'bucket', 'recordsIn'] as const
+export type BackupTargetField = (typeof backupTargetFields)[number]
+
+/** A database's host, port and name, compared without case in the host and with 5432 as default. */
+function databaseTarget(url: URL): string {
+  return `${url.hostname.toLowerCase()} ${url.port || '5432'} ${url.pathname}`
+}
+
 /**
- * What a backup run with this source and this recording `DATABASE_URL` would act on, checked by
- * the same rules as the backup and the run recorder, without connecting to anything. It returns
- * identifiers only: each database's host, port and name, and the bucket's endpoint origin and
- * name, never a credential. Because they are printed, the database names and the bucket name must
- * also have the shape of an identifier: a database name of at most 63 letters, digits, `_` and
- * `-`, and an S3 bucket name (3 to 63 lowercase letters, digits, `.` and `-`, starting and ending
- * with a letter or digit). A value pasted into the wrong field, such as a secret in the bucket
- * name, is then refused instead of printed. A missing or malformed value is
- * `invalid_configuration`, and a database URL that turns TLS off for a remote host is
- * `tls_required`.
+ * Which of the expected targets a backup run with this source and this recording `DATABASE_URL`
+ * would miss, checked by the same rules as the backup and the run recorder, without connecting to
+ * anything. It returns only the names of the fields that differ, never a configured value, so
+ * nothing that the source or the environment holds can reach a log, even a credential pasted into
+ * the wrong field. A missing or malformed source, URL or expectation is `invalid_configuration`,
+ * and a database URL that turns TLS off for a remote host is `tls_required`.
  */
-export function backupTargets(
+export function backupTargetMismatches(
   configuration: unknown,
   recordingUrl: string | undefined,
-): { source: string; objects: { endpoint: string; bucket: string }; recordsIn: string } {
-  let source: ReturnType<typeof backupSource>
-  let recording: URL
+  expected: ExpectedBackupTargets,
+): BackupTargetField[] {
   try {
-    source = backupSource(configuration)
+    const source = backupSource(configuration)
     if (!recordingUrl) throw new BackupError('invalid_configuration')
-    recording = new URL(backupDatabaseUrl(recordingUrl))
+    const recording = new URL(backupDatabaseUrl(recordingUrl))
+    const expectedDatabase = (value: string) => {
+      const url = new URL(`postgresql://${value}`)
+      if (!url.hostname || url.username || url.password || url.search || url.hash)
+        throw new BackupError('invalid_configuration')
+      return databaseTarget(url)
+    }
+    const actual: Record<BackupTargetField, string> = {
+      source: databaseTarget(new URL(source.databaseUrl)),
+      endpoint: new URL(source.objects.endpoint).origin,
+      bucket: source.objects.bucket,
+      recordsIn: databaseTarget(recording),
+    }
+    const wanted: Record<BackupTargetField, string> = {
+      source: expectedDatabase(expected.source),
+      endpoint: new URL(expected.endpoint).origin,
+      bucket: expected.bucket,
+      recordsIn: expectedDatabase(expected.recordsIn),
+    }
+    return backupTargetFields.filter((field) => actual[field] !== wanted[field])
   } catch (error) {
     throw error instanceof BackupError ? error : new BackupError('invalid_configuration')
-  }
-  const database = new URL(source.databaseUrl)
-  const databaseName = /^\/[A-Za-z0-9_][A-Za-z0-9_-]{0,62}$/
-  if (
-    !databaseName.test(database.pathname) ||
-    !databaseName.test(recording.pathname) ||
-    !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(source.objects.bucket)
-  )
-    throw new BackupError('invalid_configuration')
-  return {
-    source: database.host + database.pathname,
-    objects: { endpoint: new URL(source.objects.endpoint).origin, bucket: source.objects.bucket },
-    recordsIn: recording.host + recording.pathname,
   }
 }
 

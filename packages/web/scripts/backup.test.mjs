@@ -272,12 +272,14 @@ describe('backup operator command', () => {
     expect(JSON.stringify([output.mock.calls, error.mock.calls])).not.toContain(value)
   })
 
-  it('checks a job’s targets by the backup’s own rules, without connecting, recording or printing a credential', async () => {
+  it('compares a job’s targets by the backup’s own rules, without connecting, recording or printing a value', async () => {
     const { call, directory, filename, value, output, error, record } = await fixture()
-    // The credentials exist only in this run.
+    // The credentials exist only in this run. The hexadecimal one has the shape of a bucket and a
+    // database name, so only never printing a configured value keeps it out of the output.
     const password = randomBytes(16).toString('base64url')
     const recordingPassword = randomBytes(16).toString('base64url')
     const secretAccessKey = randomBytes(16).toString('base64url')
+    const hexCredential = randomBytes(20).toString('hex')
     const objects = {
       endpoint: 'https://objects.new.example.test',
       bucket: 'magazine-originals',
@@ -290,11 +292,19 @@ describe('backup operator command', () => {
       objects,
     }
     const recording = `postgresql://app:${recordingPassword}@db.new.example.test:5432/magazine?sslmode=require`
-    const check = (
-      configuration,
-      databaseUrl = recording,
-      args = ['check', '--directory', directory],
-    ) =>
+    const expected = {
+      '--source': 'db.new.example.test:5432/magazine',
+      '--endpoint': 'https://objects.new.example.test',
+      '--bucket': 'magazine-originals',
+      '--records-in': 'db.new.example.test:5432/magazine',
+    }
+    const argsFor = (targets = expected, root = directory) => [
+      'check',
+      '--directory',
+      root,
+      ...Object.entries(targets).flat(),
+    ]
+    const check = (configuration, databaseUrl = recording, args = argsFor()) =>
       call(args, {
         input: async () => configuration,
         create: vi.fn(),
@@ -302,14 +312,47 @@ describe('backup operator command', () => {
       })
 
     expect(await check(source)).toBe(0)
-    expect(JSON.parse(output.mock.calls[0][0])).toEqual({
-      status: 'checked',
-      source: 'db.new.example.test:5432/magazine',
-      objects: { endpoint: 'https://objects.new.example.test', bucket: 'magazine-originals' },
-      recordsIn: 'db.new.example.test:5432/magazine',
-    })
+    // No port means 5432, and a host compares without case.
+    expect(
+      await check(
+        source,
+        recording,
+        argsFor({ ...expected, '--source': 'DB.new.example.test/magazine' }),
+      ),
+    ).toBe(0)
+    expect(output.mock.calls).toEqual([
+      [JSON.stringify({ status: 'matched' })],
+      [JSON.stringify({ status: 'matched' })],
+    ])
 
-    // Each shape that backup:create refuses fails the check too, with a fixed line.
+    // A target that differs is named by its field, never by its value: a job still recording in
+    // the old database, a credential pasted into the bucket field or as the database name.
+    expect(
+      await check(source, `postgresql://app:${recordingPassword}@db.old.example.test/magazine`),
+    ).toBe(1)
+    expect(await check({ ...source, objects: { ...objects, bucket: hexCredential } })).toBe(1)
+    expect(
+      await check({
+        ...source,
+        databaseUrl: `postgresql://backup:${password}@db.new.example.test:5432/${hexCredential}`,
+      }),
+    ).toBe(1)
+    expect(
+      await check(
+        { ...source, objects: { ...objects, endpoint: 'https://objects.old.example.test' } },
+        `postgresql://app:${recordingPassword}@db.old.example.test/magazine`,
+      ),
+    ).toBe(1)
+    expect(error.mock.calls).toEqual([
+      ['Backup check found a different recordsIn.'],
+      ['Backup check found a different bucket.'],
+      ['Backup check found a different source.'],
+      ['Backup check found a different endpoint, recordsIn.'],
+    ])
+    error.mockClear()
+
+    // Each shape that backup:create refuses fails the check too, with a fixed line, and so does an
+    // expectation that names no database host.
     const { region: _region, ...withoutRegion } = objects
     const { secretAccessKey: _secret, ...withoutSecret } = objects
     const refused = [
@@ -325,58 +368,57 @@ describe('backup operator command', () => {
         { ...source, databaseUrl: `postgresql:/backup:${password}@db.new.example.test/magazine` },
         recording,
       ],
-      // A secret pasted into the bucket field, as an AWS-style secret access key looks, and names
-      // that are not identifiers, are refused rather than printed.
-      [
-        { ...source, objects: { ...objects, bucket: `wJalrXUtnFEMI/K7MDENG/${secretAccessKey}` } },
-        recording,
-      ],
-      [{ ...source, objects: { ...objects, bucket: `Magazine-${secretAccessKey}` } }, recording],
-      [
-        {
-          ...source,
-          databaseUrl: `postgresql://backup:${password}@db.new.example.test:5432/${encodeURIComponent(`x ${secretAccessKey}`)}`,
-        },
-        recording,
-      ],
-      [source, `postgresql://app:${recordingPassword}@db.new.example.test/${'a'.repeat(64)}`],
       [undefined, recording],
       // No recording database.
       [source, ''],
       [source, `postgresql://app:${recordingPassword}@[db.new/magazine`],
+      [source, recording, argsFor({ ...expected, '--records-in': '/magazine' })],
       [
         source,
         `postgresql://app:${recordingPassword}@db.new.example.test/magazine?sslmode=disable`,
       ],
     ]
-    for (const [configuration, databaseUrl] of refused) {
-      expect(await check(configuration, databaseUrl)).toBe(1)
+    for (const [configuration, databaseUrl, args] of refused) {
+      expect(await check(configuration, databaseUrl, args)).toBe(1)
     }
     expect(error.mock.calls).toEqual([
-      ...Array.from({ length: 13 }, () => ['Backup check failed (invalid_configuration).']),
+      ...Array.from({ length: 10 }, () => ['Backup check failed (invalid_configuration).']),
       ['Backup check failed (tls_required).'],
     ])
+
+    // A command line without every expected target, or with them out of order, is a usage error
+    // before anything is read.
+    const input = vi.fn()
+    for (const args of [
+      ['check', '--directory', directory],
+      argsFor({ '--source': expected['--source'], '--endpoint': expected['--endpoint'] }),
+      argsFor({ ...expected, '--bucket': '' }),
+      [...argsFor().slice(0, 3), ...argsFor().slice(5), ...argsFor().slice(3, 5)],
+    ]) {
+      expect(await call(args, { input })).toBe(1)
+      expect(error.mock.calls.at(-1)?.[0]).toContain('Usage: ')
+    }
+    expect(input).not.toHaveBeenCalled()
+
     // A missing staging directory or key file fails as backup:create would, and so does a
     // directory that this user cannot create a set in.
-    expect(
-      await check(source, recording, ['check', '--directory', path.join(directory, 'none')]),
-    ).toBe(1)
+    expect(await check(source, recording, argsFor(expected, path.join(directory, 'none')))).toBe(1)
     const readOnly = path.join(directory, 'read-only')
     await mkdir(readOnly, { mode: 0o500 })
-    expect(await check(source, recording, ['check', '--directory', readOnly])).toBe(1)
+    expect(await check(source, recording, argsFor(expected, readOnly))).toBe(1)
     expect(error.mock.calls.at(-1)).toEqual(['Backup check failed (invalid_configuration).'])
     expect(
-      await call(['check', '--directory', directory], {
+      await call(argsFor(), {
         input: async () => source,
         environment: { DATABASE_URL: recording },
       }),
     ).toBe(1)
     expect(error.mock.calls.at(-1)).toEqual(['Backup check failed (invalid_key_file).'])
 
-    expect(output).toHaveBeenCalledTimes(1)
+    expect(output).toHaveBeenCalledTimes(2)
     expect(record).not.toHaveBeenCalled()
     const printed = JSON.stringify([output.mock.calls, error.mock.calls])
-    for (const secret of [password, recordingPassword, secretAccessKey, value]) {
+    for (const secret of [password, recordingPassword, secretAccessKey, hexCredential, value]) {
       expect(printed).not.toContain(secret)
     }
   })

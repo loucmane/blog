@@ -86,17 +86,17 @@ docker run --rm --read-only --network magazine \
 
 **Pass:** the `Target:` line names the approved database host, port and database (credentials are redacted), and the command exits 0. For each ID under `Pending migrations (n):`, read its row in the [migration rollback table](migration-rollback.md#migration-table). Confirm the last known-good release is inside its application rollback window, and note its decision.
 
-Then confirm that the application and the backup use that same database. The first command is the same read-only dry run with the application's environment; on Node, run the dry run in a shell that has the application's environment instead. The second prints only the host, port and database of the backup source, never its credentials:
+Then confirm that the application and the backup use that same database. The first command is the same read-only dry run with the application's environment; on Node, run the dry run in a shell that has the application's environment instead. The second compares the backup source's database with the host, port and database of the migration's `Target:` line, which you give it as `<host>:<port>/<database>` (no port means 5432). It prints only whether they match, never a value from the file:
 
 ```sh
 docker run --rm --read-only --network magazine \
   --env-file /secure/path/application.env "$image" node scripts/migrate.mjs
 node --input-type=module \
-  --eval "import { readFileSync } from 'node:fs'; try { const database = new URL(JSON.parse(readFileSync(0, 'utf8')).databaseUrl); if (['postgres:', 'postgresql:'].includes(database.protocol) && database.hostname && database.pathname.length > 1 && database.pathname.indexOf('/', 1) < 0) console.log(database.host + database.pathname); else throw new Error() } catch { console.error('no database to read in this file'); process.exitCode = 1 }" \
-  < /absolute/private/backup-source.json
+  --eval "import { readFileSync } from 'node:fs'; const target = (value) => { const url = new URL(value); if (['postgres:', 'postgresql:'].includes(url.protocol) && url.hostname && url.pathname.length > 1 && url.pathname.indexOf('/', 1) < 0) return [url.hostname.toLowerCase(), url.port || '5432', url.pathname].join(' '); throw new Error() }; try { if (target(JSON.parse(readFileSync(0, 'utf8')).databaseUrl) === target('postgresql://' + process.argv[1])) console.log('the backup source names the expected database'); else { console.error('the backup source names a different database'); process.exitCode = 1 } } catch { console.error('no database to compare in this file'); process.exitCode = 1 }" \
+  '<host>:<port>/<database>' < /absolute/private/backup-source.json
 ```
 
-**Pass:** the dry run prints the same `Target:` line and pending list as the migration's, and the second command prints that host, port and database as `<host>:<port>/<database>` (no port means 5432). Stop on any difference: the migration, the application or the backup would act on another database. When the file cannot be read, is not JSON or holds no database URL with a host and a database name, the second command prints only `no database to read in this file` and exits 1, never what the file holds: correct the file and check again.
+**Pass:** the dry run prints the same `Target:` line and pending list as the migration's, and the second command prints `the backup source names the expected database`. Stop on any difference: the migration, the application or the backup would act on another database. When the file cannot be read, is not JSON or holds no database URL with a host and a database name, the second command prints only `no database to compare in this file` and exits 1, never what the file holds: correct the file and check again.
 
 **A new, empty database.** When the dry run lists every reviewed migration as pending, the database has no migration ledger yet, and there is nothing to back up: `backup:create` refuses a database without one. Check that the database really is empty before the first apply, with PostgreSQL 18 `psql` connected as the migration role:
 
