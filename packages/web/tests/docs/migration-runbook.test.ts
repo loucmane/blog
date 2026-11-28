@@ -611,13 +611,12 @@ function liveSourceCommand(exit: string): { script: string; file: string } | und
 }
 
 /**
- * The command of provider-exit step 10 item 5 that reads the paused backup job's effective
- * configuration: its source file and the DATABASE_URL it records its runs with.
+ * The command of provider-exit step 10 item 5 that checks the paused backup job's effective
+ * configuration: `backup:check` with the job's staging directory and source file.
  */
-function effectiveConfigurationCommand(exit: string): { script: string; file: string } | undefined {
+function effectiveConfigurationCommand(exit: string): string | undefined {
   const check = markdownSection(exit, '10. Start and check the new provider, closed to the public')
-  const match = /^ {3}node --input-type=module -e '([^']+)' (\S+)$/m.exec(check ?? '')
-  return match ? { script: match[1] ?? '', file: match[2] ?? '' } : undefined
+  return /^ {3}(corepack pnpm --filter web backup:check .+)$/m.exec(check ?? '')?.[1]
 }
 
 /** The deployment preflight's command that prints the backup source's database. */
@@ -1236,70 +1235,23 @@ describe('the scheduled backup in the provider exit and the restore', () => {
     }
   })
 
-  it('checks the paused job’s source and recording database before it resumes, without printing a credential', async () => {
-    const command = effectiveConfigurationCommand(await readFile(providerExitPath, 'utf8'))
-    expect(command?.file).toBe('/absolute/private/backup-source-new.json')
-    const script = command?.script ?? ''
-    const root = await mkdtemp(path.join(tmpdir(), 'effective-backup-'))
-    try {
-      // The credentials exist only in this run.
-      const password = randomBytes(16).toString('base64url')
-      const recordingPassword = randomBytes(16).toString('base64url')
-      const secretAccessKey = randomBytes(16).toString('base64url')
-      const objects = {
-        endpoint: 'https://objects.new.example.test',
-        bucket: 'magazine-originals',
-        region: 'auto',
-        accessKeyId: 'fixture',
-        secretAccessKey,
-      }
-      const source = path.join(root, 'backup-source-new.json')
-      await writeFile(
-        source,
-        JSON.stringify({
-          databaseUrl: `postgresql://backup:${password}@db.new.example.test:5432/magazine?sslmode=verify-full`,
-          objects,
-        }),
-      )
-      const recording = `postgresql://app:${recordingPassword}@db.new.example.test:5432/magazine?sslmode=verify-full`
-      const run = (file: string, databaseUrl: string | undefined) =>
-        runNode(['--input-type=module', '-e', script, file], {
-          env: { DATABASE_URL: databaseUrl },
-        })
-      expect(await run(source, recording)).toEqual({
-        status: 0,
-        stdout:
-          'db.new.example.test:5432/magazine https://objects.new.example.test magazine-originals records in db.new.example.test:5432/magazine\n',
-        stderr: '',
-      })
-      // A job still recording in the old database shows it.
-      expect(
-        (await run(source, 'postgresql://app:x@db.old.example.test/magazine')).stdout,
-      ).toContain('records in db.old.example.test/magazine')
-      // No recording database, a malformed one, a hostless one, a file that is not JSON and a
-      // missing file each print a fixed line and nothing of what the file or the URL holds.
-      const refused = {
-        status: 1,
-        stdout: '',
-        stderr: 'no source database, bucket and recording database to read\n',
-      }
-      const truncated = path.join(root, 'truncated.json')
-      await writeFile(truncated, `{"databaseUrl": "postgresql://backup:${password}@db.new`)
-      for (const [file, databaseUrl] of [
-        [source, undefined],
-        [source, `postgresql://app:${recordingPassword}@[db.new.example.test/magazine`],
-        [source, `postgresql:/app:${recordingPassword}@db.new.example.test/magazine`],
-        [truncated, recording],
-        [path.join(root, 'none'), recording],
-      ] as const) {
-        const result = await run(file, databaseUrl)
-        expect(result).toEqual(refused)
-        expect(JSON.stringify(result)).not.toContain(recordingPassword)
-        expect(JSON.stringify(result)).not.toContain(password)
-      }
-    } finally {
-      await rm(root, { recursive: true, force: true })
-    }
+  it('checks the paused job with backup:check, which is the job’s own command with check in place of create', async () => {
+    const [exit, manifest] = await Promise.all([
+      readFile(providerExitPath, 'utf8'),
+      readFile(path.join(webRoot, 'package.json'), 'utf8'),
+    ])
+    const command = effectiveConfigurationCommand(exit)
+    const create = /^ {3}(corepack pnpm --filter web backup:create .+)$/m.exec(
+      markdownSection(exit, '13. Accept and decommission') ?? '',
+    )?.[1]
+    expect(create).toBeDefined()
+    expect(command).toBe(create?.replace('backup:create', 'backup:check'))
+    // The check is the command's own, which applies the backup's rules (scripts/backup.test.mjs).
+    const scripts = (JSON.parse(manifest) as { scripts: Record<string, string> }).scripts
+    expect(scripts['backup:check']).toBe('node scripts/backup.mjs check')
+    expect(
+      markdownSection(exit, '10. Start and check the new provider, closed to the public'),
+    ).not.toContain('node --input-type=module')
   })
 
   it('prints only the backup source’s database in the deployment preflight, and a fixed line for a malformed file', async () => {

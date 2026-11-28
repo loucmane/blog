@@ -271,4 +271,93 @@ describe('backup operator command', () => {
     })
     expect(JSON.stringify([output.mock.calls, error.mock.calls])).not.toContain(value)
   })
+
+  it('checks a job’s targets by the backup’s own rules, without connecting, recording or printing a credential', async () => {
+    const { call, directory, filename, value, output, error, record } = await fixture()
+    // The credentials exist only in this run.
+    const password = randomBytes(16).toString('base64url')
+    const recordingPassword = randomBytes(16).toString('base64url')
+    const secretAccessKey = randomBytes(16).toString('base64url')
+    const objects = {
+      endpoint: 'https://objects.new.example.test',
+      bucket: 'magazine-originals',
+      region: 'auto',
+      accessKeyId: 'fixture',
+      secretAccessKey,
+    }
+    const source = {
+      databaseUrl: `postgresql://backup:${password}@db.new.example.test:5432/magazine?sslmode=verify-full`,
+      objects,
+    }
+    const recording = `postgresql://app:${recordingPassword}@db.new.example.test:5432/magazine?sslmode=require`
+    const check = (
+      configuration,
+      databaseUrl = recording,
+      args = ['check', '--directory', directory],
+    ) =>
+      call(args, {
+        input: async () => configuration,
+        create: vi.fn(),
+        environment: { MAGAZINE_BACKUP_KEY_FILE: filename, DATABASE_URL: databaseUrl },
+      })
+
+    expect(await check(source)).toBe(0)
+    expect(JSON.parse(output.mock.calls[0][0])).toEqual({
+      status: 'checked',
+      source: 'db.new.example.test:5432/magazine',
+      objects: { endpoint: 'https://objects.new.example.test', bucket: 'magazine-originals' },
+      recordsIn: 'db.new.example.test:5432/magazine',
+    })
+
+    // Each shape that backup:create refuses fails the check too, with a fixed line.
+    const { region: _region, ...withoutRegion } = objects
+    const { secretAccessKey: _secret, ...withoutSecret } = objects
+    const refused = [
+      [{ ...source, objects: withoutRegion }, recording],
+      [{ ...source, objects: withoutSecret }, recording],
+      [{ ...source, objects: { ...objects, extra: 'x' } }, recording],
+      [
+        { ...source, objects: { ...objects, endpoint: 'http://objects.new.example.test' } },
+        recording,
+      ],
+      [{ ...source, databaseUrl: `postgresql://backup:${password}@[db.new/magazine` }, recording],
+      [
+        { ...source, databaseUrl: `postgresql:/backup:${password}@db.new.example.test/magazine` },
+        recording,
+      ],
+      [undefined, recording],
+      // No recording database.
+      [source, ''],
+      [source, `postgresql://app:${recordingPassword}@[db.new/magazine`],
+      [
+        source,
+        `postgresql://app:${recordingPassword}@db.new.example.test/magazine?sslmode=disable`,
+      ],
+    ]
+    for (const [configuration, databaseUrl] of refused) {
+      expect(await check(configuration, databaseUrl)).toBe(1)
+    }
+    expect(error.mock.calls).toEqual([
+      ...Array.from({ length: 9 }, () => ['Backup check failed (invalid_configuration).']),
+      ['Backup check failed (tls_required).'],
+    ])
+    // A missing staging directory or key file fails as backup:create would.
+    expect(
+      await check(source, recording, ['check', '--directory', path.join(directory, 'none')]),
+    ).toBe(1)
+    expect(
+      await call(['check', '--directory', directory], {
+        input: async () => source,
+        environment: { DATABASE_URL: recording },
+      }),
+    ).toBe(1)
+    expect(error.mock.calls.at(-1)).toEqual(['Backup check failed (invalid_key_file).'])
+
+    expect(output).toHaveBeenCalledTimes(1)
+    expect(record).not.toHaveBeenCalled()
+    const printed = JSON.stringify([output.mock.calls, error.mock.calls])
+    for (const secret of [password, recordingPassword, secretAccessKey, value]) {
+      expect(printed).not.toContain(secret)
+    }
+  })
 })

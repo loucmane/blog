@@ -130,8 +130,19 @@ above, so a Neon `DATABASE_URL` works as Neon gives it. The run is written throu
 node-postgres alone, as described there. Its role needs `INSERT` on `operation_runs`; the
 application's own role already has it.
 For a dedicated recording role, run `GRANT INSERT ON operation_runs TO <recording-role>`.
-`backup:verify` and `backup:prune` record nothing. `backup:create` exits with one of three
-codes:
+`backup:verify` and `backup:prune` record nothing.
+
+`backup:check` takes the same arguments, input and environment as `backup:create` and applies
+its rules, and those of the run recorder, to the key file, the directory, the source and
+`DATABASE_URL`. It connects to nothing and records nothing. It prints
+`{"status":"checked","source":…,"objects":{"endpoint":…,"bucket":…},"recordsIn":…}`: the
+source database's host, port and name, the bucket's endpoint origin and name, and the recording
+database's host, port and name, never a credential. Any refusal prints only
+`Backup check failed (<code>).` and exits 1. Run it with a scheduled job's own definition to
+see what the job would back up and where it would record its run; the
+[provider exit](runbooks/provider-exit.md) does so before it resumes a paused job.
+
+`backup:create` exits with one of three codes:
 
 - `0`: the set was created and its run recorded.
 - `1`: the backup failed. Its failure is recorded when the database accepts it; the warning

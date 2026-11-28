@@ -6,7 +6,7 @@ import { readConfiguration, recordFinishedRun, recordRun } from './restore-drill
 import { registerApplicationModules } from './subscribers.mjs'
 
 const usage =
-  'Usage: backup:create --directory /absolute/root < source.json | backup:verify --directory /absolute/root/backup-ID | backup:prune --directory /absolute/root [--dry-run]. backup:create records its run in the application database that DATABASE_URL names.'
+  'Usage: backup:create --directory /absolute/root < source.json | backup:check --directory /absolute/root < source.json | backup:verify --directory /absolute/root/backup-ID | backup:prune --directory /absolute/root [--dry-run]. backup:create records its run in the application database that DATABASE_URL names. backup:check connects to nothing and records nothing: it checks the key file, the directory, the source and DATABASE_URL as backup:create would, and prints the source database, the bucket and the recording database without credentials.'
 
 async function backupRunOf(startedAt, finishedAt, failureReason) {
   const { backupRun } = await import('../src/server/operations/operation-runs.ts')
@@ -32,13 +32,15 @@ export async function runBackupCommand({
   const [operation, flag, directory, dryRun] = args
   if (
     (args.length === 1 && operation === '--help') ||
-    (args.length === 2 && ['create', 'verify', 'prune'].includes(operation) && flag === '--help')
+    (args.length === 2 &&
+      ['create', 'check', 'verify', 'prune'].includes(operation) &&
+      flag === '--help')
   ) {
     output(usage)
     return 0
   }
   if (
-    !['create', 'verify', 'prune'].includes(operation) ||
+    !['create', 'check', 'verify', 'prune'].includes(operation) ||
     flag !== '--directory' ||
     !directory ||
     !path.isAbsolute(directory) ||
@@ -55,7 +57,17 @@ export async function runBackupCommand({
     try {
       const key = await readBackupKey(environment.MAGAZINE_BACKUP_KEY_FILE)
       const target = path.resolve(directory)
-      const { pruneBackups, verifyBackup } = await import('../src/server/operations/backup.ts')
+      const { backupTargets, pruneBackups, verifyBackup } =
+        await import('../src/server/operations/backup.ts')
+      if (operation === 'check') {
+        // What the scheduled job would act on, by the rules of the backup and the run recorder.
+        // It connects to nothing and records no run.
+        const { requireBackupDirectory } = await import('../src/server/operations/backup-set.ts')
+        await requireBackupDirectory(target)
+        const targets = backupTargets(await input(), environment.DATABASE_URL)
+        output(JSON.stringify({ status: 'checked', ...targets }))
+        return 0
+      }
       if (operation === 'prune') {
         const plan = await pruneBackups(target, key, dryRun === '--dry-run')
         output(JSON.stringify(plan))
