@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -626,7 +626,7 @@ function preflightSourceScript(deployment: string): string | undefined {
 }
 
 /**
- * Runs Node with `args`, and collects what it prints. Standard input is closed, or reads the file
+ * Runs Node with `args`, and collects what it prints. Standard input is empty, or holds the file
  * `input`. NODE_OPTIONS and DATABASE_URL are cleared, so that only the command's own output
  * counts and only `env` gives it a database; an `env` value of undefined removes that variable.
  */
@@ -634,24 +634,20 @@ async function runNode(
   args: readonly string[],
   { input, env = {} }: { input?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  const environment: Record<string, string | undefined> = {
-    ...process.env,
-    NODE_OPTIONS: '',
-    DATABASE_URL: undefined,
-    ...env,
-  }
-  for (const [name, value] of Object.entries(environment)) {
+  const environment: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: '' }
+  Reflect.deleteProperty(environment, 'DATABASE_URL')
+  for (const [name, value] of Object.entries(env)) {
     if (value === undefined) Reflect.deleteProperty(environment, name)
+    else environment[name] = value
   }
-  const stdin = input === undefined ? undefined : await open(input, 'r')
+  const contents = input === undefined ? '' : await readFile(input)
   const child = spawn(process.execPath, args, {
     env: environment,
-    stdio: [stdin?.fd ?? 'ignore', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'],
   })
-  // The child holds its own copy of the descriptor once it has started.
-  child.on('spawn', () => {
-    void stdin?.close()
-  })
+  // A command that does not read its input may exit before the write finishes.
+  child.stdin.on('error', () => undefined)
+  child.stdin.end(contents)
   let stdout = ''
   let stderr = ''
   child.stdout.setEncoding('utf8').on('data', (chunk: string) => {

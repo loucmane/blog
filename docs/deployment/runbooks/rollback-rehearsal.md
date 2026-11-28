@@ -1,6 +1,6 @@
 # Rehearse a rollback locally
 
-**Status:** Procedure and script; the recorded run passed on 2026-11-28 at revision `971e8a9`, in its own Compose project, with 30 tables fingerprinted (evidence in docs/worklog/blog-0046.6.md)
+**Status:** Procedure and script; the recorded run passed on 2026-11-28 at revision `789acd1`, in its own Compose project, with 31 tables fingerprinted and `5034842` as the previous release (evidence in docs/worklog/blog-0046.6.md)
 
 **Updated:** 2026-11-28
 
@@ -19,7 +19,7 @@ This rehearses the rollback paths of the [deployment runbook](deployment.md) on 
 
 A table's fingerprint is its row count and the SHA-256 of its rows, computed the way the [restore drill](../backup-restore.md#repeatable-local-drill) computes them. Comparing fingerprints catches a down file that changes rows in place as well as one that loses them. A down file may drop a table that its own migration created, but only an empty one.
 
-In this tree the latest migration is `0010_subscriber_privacy_events`, so the same down file runs twice: once with no privacy history (it applies), and once with it (it refuses). When a newer migration lands, the script rolls that one back and still uses 0010 for the refusal. The script learns the migration list and reads each down file from the current image, so it rehearses the release artifact itself.
+In this tree the latest migration is `0011_operation_runs`. The script rolls it back and re-applies it, then plants privacy history and shows `0010_subscriber_privacy_events.down.sql` refusing. Neither the seed nor the rehearsal's own backup records a run in `operation_runs`, so 0011's own down applies; once a run is recorded, it refuses as its [entry](migration-rollback.md#0011_operation_runs) says. When a newer migration lands, the script rolls that one back and still uses 0010 for the refusal. The script learns the migration list and reads each down file from the current image, so it rehearses the release artifact itself.
 
 The script passes configuration to containers through the environment, never in arguments. Its output omits configured values and raw Docker or PostgreSQL output. It removes the containers it starts, but not the Compose services. The backup uses a key that exists only in memory, runs `pg_dump` inside the Compose PostgreSQL 18 service, and deletes the set after verifying it.
 
@@ -73,17 +73,17 @@ node packages/web/scripts/rollback-rehearsal.mjs \
   "magazine:$current" "$current" "magazine:$previous" "$previous" "$project"
 ```
 
-Expected output. The counts come from the North House seed, and the 30 tables are every table that migrations 0001 to 0010 create. The JSON summary is the evidence record; it contains no credentials or content:
+Expected output. The counts come from the North House seed, and the 31 tables are every table that migrations 0001 to 0011 create. While 0011 is rolled back, its empty `operation_runs` is gone, so 30 tables keep their fingerprints. The JSON summary is the evidence record; it contains no credentials or content:
 
 ```text
 PASS both images carry their source revision labels
 PASS claimed an empty fixture database, and the loopback port reaches it
-PASS applied 10 migrations; the dry run reports none pending
+PASS applied 11 migrations; the dry run reports none pending
 PASS current release serves seeded stories (12 articles, 13 originals, 1 subscriber)
 PASS backup-<id> created and verified with 13 originals
-PASS rolled back 0010_subscriber_privacy_events; the dry run lists it as pending, and 30 tables keep their row counts and SHA-256 fingerprints
-PASS re-applied 0010_subscriber_privacy_events; the dry run reports none pending, and all 30 table fingerprints match those before the rollback
-PASS 0010_subscriber_privacy_events.down.sql refused; the migration ledger and all 30 table fingerprints are unchanged
+PASS rolled back 0011_operation_runs; the dry run lists it as pending, and 30 tables keep their row counts and SHA-256 fingerprints
+PASS re-applied 0011_operation_runs; the dry run reports none pending, and all 31 table fingerprints match those before the rollback
+PASS 0010_subscriber_privacy_events.down.sql refused; the migration ledger and all 31 table fingerprints are unchanged
 PASS previous release serves the seeded stories, feed and owner sign-in on the current schema
 PASS rollback rehearsal
 {
@@ -94,9 +94,9 @@ PASS rollback rehearsal
   "current": { "revision": "<current>", "image": "sha256:<id>" },
   "previous": { "revision": "<previous>", "image": "sha256:<id>" },
   "migrations": {
-    "applied": 10,
-    "rolledBack": "0010_subscriber_privacy_events",
-    "reapplied": "0010_subscriber_privacy_events",
+    "applied": 11,
+    "rolledBack": "0011_operation_runs",
+    "reapplied": "0011_operation_runs",
     "refused": "0010_subscriber_privacy_events"
   },
   "backup": { "name": "backup-<id>", "snapshotAt": "<UTC timestamp>", "originals": 13 },
@@ -107,9 +107,9 @@ PASS rollback rehearsal
     "subscribers": 1,
     "subscriber_consents": 1,
     "subscription_events": 1,
-    "content_schema_migrations": 10
+    "content_schema_migrations": 11
   },
-  "fingerprintedTables": 30
+  "fingerprintedTables": 31
 }
 ```
 
