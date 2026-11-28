@@ -2,7 +2,7 @@
 
 **Status:** Procedure; no provider exit has been performed, and the target providers are not chosen
 
-**Updated:** 2026-11-27
+**Updated:** 2026-11-28
 
 This is for the maintainer who moves the magazine off its hosting providers. Examples are the managed Vercel, Neon and R2 candidates moving to the [portable container](../container.md), or one database or bucket provider moving to another. It applies the [restore contract](../backup-restore.md#provider-exit): standard PostgreSQL data, S3-compatible originals with checksums, configuration recreated for the new provider, and the same immutable revision. The owner and reader smoke paths pass before DNS changes. The old provider stays in maintenance, with the application locked out of the old database, until verification and approved decommissioning.
 
@@ -14,11 +14,11 @@ Keep the canonical origin. Owner authentication (`BETTER_AUTH_URL`), passkeys, f
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | Prepare, days ahead         | 1–5: inventory, provision, configure, rehearse, lower the DNS TTL                                                                 | Yes; the old provider keeps serving and accepting writes                                        |
 | Freeze and copy             | 6–9: put the site into maintenance, lock the application out of the old database, back up, copy and verify the database and media | Yes; reopen the old provider and discard the copy                                               |
-| Check, closed to the public | 10: grant, start and check the new provider from the verifying machine only                                                       | Yes; reopen the old provider and drop the new database, which loses only the checks' own writes |
+| Check, closed to the public | 10: grant, start and check the new provider from the verifying machine only, and point the paused backup at it                    | Yes; reopen the old provider and drop the new database, which loses only the checks' own writes |
 | Write-enable checkpoint     | 11–12: open the new host to the public or switch DNS to it, enable its schedulers, purge caches                                   | No; step 11 is the point of no return                                                           |
-| Accept and decommission     | 13: watch, restore the TTL, retire the old provider after approval                                                                | No                                                                                              |
+| Accept and decommission     | 13: watch, restore the TTL, back up the new provider, retire the old one after approval                                           | No                                                                                              |
 
-**Point of no return:** the write-enable checkpoint in step 11, when public traffic reaches the new host and its schedulers start. Record its time. Until then the old provider serves only a maintenance page, no application connection role can connect to the old database through any endpoint, and none of them has a session left there. The new host is reachable only from the verifying machine. The only writes its database takes are those of the operator's step 10 checks: the session and passkey records of the owner sign-in check, and the page-view and Web Vitals aggregates that the browser checks report. Going back before the checkpoint loses those check writes, and only those: nothing on the old provider needs them, and every write of the owner, the readers and the scheduled jobs is in the old database. After the checkpoint the new database holds owner edits, scheduled publications, outbox completions and reader subscriptions that the old one lacks. Going back is then a reverse provider exit: this runbook, run in the other direction.
+**Point of no return:** the write-enable checkpoint in step 11, when public traffic reaches the new host and its schedulers start. Record its time. Until then the old provider serves only a maintenance page, no application connection role can connect to the old database through any endpoint, and none of them has a session left there. The new host is reachable only from the verifying machine. The only writes its database takes are those of the operator's step 10 checks: the session and passkey records of the owner sign-in check, the `exported` event that the export check adds to one subscriber's history, and the page-view and Web Vitals aggregates that the browser checks report. Going back before the checkpoint loses those check writes, and only those: nothing on the old provider needs them, the private directory notes the export check, and every write of the owner, the readers and the scheduled jobs is in the old database. After the checkpoint the new database holds owner edits, scheduled publications, outbox completions and reader subscriptions that the old one lacks. Going back is then a reverse provider exit: this runbook, run in the other direction.
 
 ## Connect to both databases
 
@@ -115,7 +115,8 @@ Record names, versions and settings, never secret values:
 
 - **Media:** bucket, endpoint, region, object count and size, versioning. Originals are listed in `media_assets`; renditions in `media_renditions` can be rebuilt.
 - **Configuration:** every variable the deployment sets, against the [central environment table](../reader-lab-preview.md#complete-environment-table).
-- **Scheduled jobs:** the callers of `POST /api/internal/publication-jobs` and `POST /api/internal/outbox/drain` ([outbox drain runbook](../outbox-drain.md)): where each runs, its schedule and its credential reference. Also the scheduled independent backup, if one runs, and how to pause it.
+- **Scheduled jobs:** the callers of `POST /api/internal/publication-jobs` and `POST /api/internal/outbox/drain` ([outbox drain runbook](../outbox-drain.md)): where each runs, its schedule and its credential reference. Also the scheduled independent backup, if one runs: how to pause it, and the private source file that it runs with ([backup runbook](../backup-restore.md#run-the-independent-backup)).
+- **Export check:** agree with the owner which subscriber they export in step 10, by an address that the owner holds, preferably their own subscription. Record only that the owner holds one, never the address. When subscribers exist but the owner holds none of their addresses, the owner subscribes their own address with the public form now and confirms it, so that the copy holds it.
 - **Redirects:** HTTP to HTTPS and `www` to the canonical host at the provider or proxy. The application keeps its own: `/blog/:slug` to `/stories/:slug` in `next.config.ts`, and slug history in the `slug_redirects` table.
 - **Cache:** any CDN in front of the origin, its cache rules and how to purge it.
 - **DNS:** the records for the canonical host and their current TTLs, the DNS provider, and who can change it.
@@ -123,7 +124,7 @@ Record names, versions and settings, never secret values:
 ## 2. Provision the new provider
 
 - PostgreSQL 18 with an empty database, a migration role and a separate role for the application. Create the application's role as in step 1, with `CREATE ROLE` and `\password`, or through the provider; step 10 grants its privileges after the restore. The migration role restores and owns the tables. It needs `CREATE` on the database, because the restore creates the trusted `pg_trgm` extension. Give it the lockout privileges of step 1 as well, for each application connection role there, so that a later move can lock the application out here. Use a direct connection, not a transaction pooler.
-- A private S3-compatible bucket and a credential scoped to it.
+- A private S3-compatible bucket and a credential scoped to it. For the scheduled backup, a second credential that may only list and get its objects.
 - The application host: the container image or Node, as in the [container guide](../container.md), behind an HTTPS proxy. Keep it closed to the public until the write-enable checkpoint in step 11: its firewall or proxy admits only the verifying machine's address (provider not chosen). Issue the TLS certificate for the canonical host before cutover with a DNS-validated challenge; HTTP validation needs DNS that already points at the new host.
 - The schedulers for both jobs, created **disabled**.
 
@@ -156,7 +157,7 @@ dig +noall +answer '<canonical-host>'
 
 The freeze does not rest on revoked privileges. The site goes into maintenance, every application connection role of step 1 loses its login, and their sessions are ended. A check that every role can run shows that no session is left, and connection attempts with the application's own credentials show that every endpoint refuses them. Every probe and check of the freeze reads only `pg_stat_activity`, `pg_roles` and the maintenance page, never an application table. It therefore also works on a database where a down file dropped tables, which the [whole-database restore](migration-rollback.md#restore-lost-rows) needs.
 
-Keep a **freeze record** in the exit record while you freeze: one line for each lockout action, in the order you take it. That is a `NOLOGIN` line for each application connection role, and a line for each block that the provider sets, with what it covers and how it is lifted. A later step that points the service the reopen starts at another database or bucket adds a **settings line** before it changes anything: the secret-manager entries of the service's `DATABASE_URL` and media settings before the change (`MAGAZINE_MEDIA_ENDPOINT`, `MAGAZINE_MEDIA_BUCKET`, `MAGAZINE_MEDIA_REGION` and the credential pair), never their values. A whole-database restore does this in [its step 9](migration-rollback.md#restore-lost-rows), and so does step 10 when the move keeps the application host. The reopen at the end of this step undoes exactly these lines, newest first.
+Keep a **freeze record** in the exit record while you freeze: one line for each lockout action, in the order you take it. That is a `NOLOGIN` line for each application connection role, and a line for each block that the provider sets, with what it covers and how it is lifted. A later step that points the service the reopen starts at another database or bucket adds a **settings line** before it changes anything: the secret-manager entries of the service's `DATABASE_URL` and media settings before the change (`MAGAZINE_MEDIA_ENDPOINT`, `MAGAZINE_MEDIA_BUCKET`, `MAGAZINE_MEDIA_REGION` and the credential pair), never their values. A whole-database restore does this in [its step 9](migration-rollback.md#restore-lost-rows), and so does step 10 when the move keeps the application host. Step 10 item 5 adds one for the scheduled backup before it points the paused job at the new provider: the job's source file and the secret-manager entries of its `databaseUrl` and `objects` settings, never their values. The reopen at the end of this step undoes exactly these lines, newest first.
 
 1. Ask the owner to stop editing and to leave the workspace.
 2. Disable both schedulers on the old provider, and pause the scheduled independent backup: step 7 takes the final one. Scheduled stories that fall due during the freeze publish on the first worker run after the write-enable checkpoint. Pending outbox events stay in the database and move with it.
@@ -231,7 +232,7 @@ Keep a **freeze record** in the exit record while you freeze: one line for each 
 
 **Reopen the old provider** at any point before the write-enable checkpoint, to roll back. Undo exactly what the freeze record lists, newest line first. Before maintenance ends, prove both endpoints, and prove that the service reads the old database and the old bucket:
 
-1. **Undo each line of the freeze record, newest first.** For a settings line, give the service back the settings that the line names, from their secret-manager entries, and stop every instance that runs with the other database or bucket. Start nothing yet. A container keeps the environment it was created with, so the container that the freeze stopped in its item 4 still has the old settings. Item 3 below starts that one, never one created with the new settings. For a `NOLOGIN` line, give that line's role its login back:
+1. **Undo each line of the freeze record, newest first.** For a settings line, give the service back the settings that the line names, from their secret-manager entries, and stop every instance that runs with the other database or bucket. Start nothing yet. A container keeps the environment it was created with, so the container that the freeze stopped in its item 4 still has the old settings. Item 3 below starts that one, never one created with the new settings. For the scheduled backup's settings line, point the paused job back at the source file that the line names; item 5 resumes it. For a `NOLOGIN` line, give that line's role its login back:
 
    ```sh
    psql --dbname=service=magazine-old --no-psqlrc --variable=ON_ERROR_STOP=1 \
@@ -251,9 +252,9 @@ Keep a **freeze record** in the exit record while you freeze: one line for each 
 
    On Node, run `node packages/web/scripts/migrate.mjs` in a shell with the service's environment, and read the two settings there. On a managed host (not provisioned), read the deployment's settings in the provider's console.
 
-   **Pass:** the dry run's `Target:` line names the old database, with the host, port and database of the deployment record, and the dry run then prints its pending list. The two settings name the endpoint and bucket that the service used before the freeze. Then the reader check of deployment step 6 passes on the service's own address, with a published story's images, which the service reads from that bucket. Any other database or bucket: stop, correct the settings as in item 1, and check again. Maintenance stays on until this passes.
+   **Pass:** the dry run's `Target:` line names the old database, with the host, port and database of the deployment record, and the dry run then prints its pending list. The two settings name the endpoint and bucket that the service used before the freeze. Then the reader check of deployment step 6 passes on the service's own address, with a published story's images, which the service reads from that bucket. When the old database has no published story or no original, which the content kinds of step 10 item 3 show on `magazine-old`, that part of the check is in its empty state. Any other database or bucket: stop, correct the settings as in item 1, and check again. Maintenance stays on until this passes.
 
-5. **End maintenance** by pointing the proxy or the host back at the application. Then re-enable both schedulers and the scheduled backup, and tell the owner to resume.
+5. **End maintenance** by pointing the proxy or the host back at the application. Then re-enable both schedulers and the scheduled backup, with its old source file, and tell the owner to resume.
 
 **Pass:** every line of the freeze record is undone, newest first: the settings are back, `psql` printed `ALTER ROLE` for each `NOLOGIN` line, and the provider confirmed each lifted block. Before maintenance ends, both positive controls print `1` and the service reads the old database and bucket. Then the canonical origin's health check passes, and the first scheduler runs answer HTTP 200.
 
@@ -378,7 +379,30 @@ The public cannot reach the new host until the write-enable checkpoint in step 1
 
 3. **Start the application, closed to the public.** Deploy the same immutable revision: the retained image by digest, or the same commit built as in steps 2 and 5 of the [deployment runbook](deployment.md). Start it with the new configuration, its normal role and the schedulers still disabled. When the move keeps the application host and changes only the database or the bucket, this changes the settings of the service that a reopen starts. In that case, first add a settings line to the freeze record (step 6), and start the container under a new name, leaving the one that step 6 stopped as it is. Check it through the canonical name. Use `curl --resolve '<canonical-host>:443:<new-host-address>'` for HTTP checks. On the verifying machine only, map the name to the new address in its hosts file for the browser checks.
 
-   **Pass:** steps 6 and 7 of the deployment runbook pass against the new host, owner sign-in included: a published story's images, the revision evidence for the new host's platform, both worker routes refusing calls without their credential, and the owner or a designated test owner signing in at `/owner/sign-in`, opening and previewing a draft, and signing out. The operator never handles the owner's password. In the health report, `checks.search.status` is `up` as well. Also check the redirects: an old slug answers `308` to the story's current path, a removed story answers `410`, `/blog/<slug>` answers `308` to `/stories/<slug>`, and HTTP and `www` reach the canonical HTTPS origin. From a machine that the firewall does not admit, the same `curl --resolve` request fails to connect. Remove the hosts-file entry afterwards.
+   Some checks need content: a published story, a story's draft to open, images, old slugs and removed stories. A magazine can lack any of these, and an empty one lacks them all. A check passes when the new host matches the old database, not only when content exists. So first count each kind on both sides, the new side as the new application role:
+
+   ```sh
+   kinds="SELECT json_build_object(
+     'published_stories', (SELECT count(*) FROM articles WHERE status = 'published' AND deleted_at IS NULL),
+     'workspace_stories', (SELECT count(*) FROM articles WHERE deleted_at IS NULL),
+     'gone_stories', (SELECT count(*) FROM articles WHERE published_at IS NOT NULL AND (status = 'unpublished' OR deleted_at IS NOT NULL)),
+     'slug_redirects', (SELECT count(*) FROM slug_redirects),
+     'media_assets', (SELECT count(*) FROM media_assets))"
+   psql --dbname=service=magazine-old --no-psqlrc --tuples-only --no-align --command="$kinds"
+   psql --dbname=service=magazine-new-app --no-psqlrc --variable=ON_ERROR_STOP=1 --tuples-only --no-align \
+     --command="$kinds"
+   ```
+
+   **Pass:** both print the same line. Record it in the move record. Different lines mean that the copy differs from the old database: find out why, as in step 8. Each kind that counts `0` on both sides has an empty state, in which its check passes, and the move record says so, for example `gone_stories: 0 on both sides`:
+   - `published_stories`: no story page to request, and no title for the search queries. `/`, the feed, both sitemap documents and robots still answer as in deployment step 6.
+   - `workspace_stories`: no draft to open. The owner still signs in, sees the workspace without a story, and signs out.
+   - `media_assets`: no image to load. The media check of step 9 printed `media check passed: 0 originals`.
+   - `slug_redirects`: no old slug to request.
+   - `gone_stories`: no removed story to request.
+
+   A kind that counts more than `0` keeps its check.
+
+   **Pass:** steps 6 and 7 of the deployment runbook pass against the new host, owner sign-in included, each content check in its empty state where its kind counts `0`: a published story with its images, the revision evidence for the new host's platform, both worker routes refusing calls without their credential, and the owner or a designated test owner signing in at `/owner/sign-in`, opening and previewing a story's draft, and signing out. The operator never handles the owner's password. In the health report, `checks.search.status` is `up` as well. Also check the redirects: an old slug answers `308` to the story's current path, a removed story answers `410`, `/blog/<slug>` answers `308` to `/stories/<slug>` for any slug, and HTTP and `www` reach the canonical HTTPS origin. From a machine that the firewall does not admit, the same `curl --resolve` request fails to connect. Remove the hosts-file entry afterwards.
 
    Then check the rest of the [restore contract](../backup-restore.md#restore-drill), from the verifying machine and still closed to the public:
    - **Schedule records:** the owner's job view lists the scheduled stories that the copy holds, at their times.
@@ -390,9 +414,20 @@ The public cannot reach the new host until the write-enable checkpoint in step 1
        --command="SELECT slug FROM article_search_documents WHERE public.strict_word_similarity('<mistyped-title-word>', title) > 0.3"
      ```
 
-     **Pass:** both list the story's slug. The second is the typo fallback, which needs `pg_trgm` in schema `public` ([0006 entry](migration-rollback.md#0006_search_query_support)).
+     **Pass:** both list the story's slug. The second is the typo fallback, which needs `pg_trgm` in schema `public` ([0006 entry](migration-rollback.md#0006_search_query_support)). In the empty state of `published_stories`, skip the two queries: the health report's search check is the whole check.
 
-   - **Export generation:** no command generates the portable export from a hosted database yet. Run the [restore drill](../backup-restore.md#repeatable-local-drill) on the final backup set of step 7, with the encrypted-set source and a fresh loopback target. It restores the frozen state that the new database holds, then generates and validates the portable export, subscribers and consent included. **Pass:** the drill exits 0, and its evidence records the export digest. Then the owner checks the export path on the new host: in `/owner/subscribers`, export an address that has no subscriber, such as `export-check@example.invalid`. **Pass:** the page answers `No subscriber with that address; nothing was exported.`, and nothing is written. Never export a real subscriber as a check: each export appends an `exported` event to that subscriber's history, which is a privacy record.
+   - **Export generation:** no command generates the portable export from a hosted database yet. Run the [restore drill](../backup-restore.md#repeatable-local-drill) on the final backup set of step 7, with the encrypted-set source and a fresh loopback target. It restores the frozen state that the new database holds, then generates and validates the portable export, subscribers and consent included. **Pass:** the drill exits 0, and its evidence records the export digest.
+
+     Then generate a real export on the new host, as the new application role, before writes are enabled. An address without a subscriber proves nothing, because the lookup returns before it reads any consent or history. Count the subscribers who still have an address, as the new application role:
+
+     ```sh
+     psql --dbname=service=magazine-new-app --no-psqlrc --variable=ON_ERROR_STOP=1 --tuples-only --no-align \
+       --command='SELECT count(*) FROM subscribers WHERE email_canonical IS NOT NULL'
+     ```
+
+     - **With `0`:** record the check in the move record as `not applicable: no subscribers`, with the count. Create no subscriber for it: the subscription history is append-only, so a subscriber made for a check could later be erased, but never removed.
+     - **Otherwise** the owner exports the subscriber of step 1's export check in `/owner/subscribers`. **Pass:** the page downloads the subscriber's JSON export. It lists that subscriber, their consents and their history, and the history includes the `exported` event of this check. That event stays in the subscriber's history on the new database. Note the subscriber's ID from the export and the time in the private directory of [Connect to both databases](#connect-to-both-databases), never the address. The move record says only that the export check passed. Keep the export file private too, and delete it once checked.
+
    - **Audit readability:** read the audit trail as the new application role, and compare it with the old database's:
 
      ```sh
@@ -404,21 +439,28 @@ The public cannot reach the new host until the write-enable checkpoint in step 1
 
      **Pass:** both print the same line: the number of audit events and the time of the newest. A permission error means that the role lacks a grant. Opening a story in the owner check above also reads its audit events through the application.
 
-4. **Keep to the checks' own writes.** Save nothing, publish nothing, subscribe to nothing and export no subscriber on the new host; the owner must not edit. The new database then takes only the checks' own writes:
+4. **Keep to the checks' own writes.** Save nothing, publish nothing and subscribe to nothing on the new host, and export no subscriber but the export check's; the owner must not edit. The new database then takes only the checks' own writes:
    - the owner sign-in's session, which sign-out deletes again;
    - with a passkey, its challenge, which sign-in deletes once used, and the passkey's signature counter;
+   - the `exported` event of the export check, which the private directory notes;
    - the page-view and Web Vitals aggregates that the browser checks report to `/api/vitals`.
 
    The schedulers are disabled and only the verifying machine reaches the host, so nothing else writes.
 
-**To go back instead**, reopen the old provider as at the end of [step 6](#6-freeze-the-old-provider), and drop the new database before you try again. That loses the checks' writes above, and only those; nothing on the old provider needs them.
+5. **Point the paused backup at the new provider.** The scheduled independent backup has been paused since step 6 item 2, and step 11 resumes it. From then on it must back up the new database and bucket, never the old ones. Before you change anything, add its settings line to the freeze record: the job's source file, and the secret-manager entries of that file's `databaseUrl` and `objects` settings, never their values. From the release that records backup runs (blog-0046.3), the line also names the entry of the job's `DATABASE_URL`, which then points at the new database as well.
+
+   Then write a new private source file (mode 0600), as in the [backup runbook](../backup-restore.md#run-the-independent-backup), for example `/absolute/private/backup-source-new.json`. Its `databaseUrl` names the new database, as the new provider's migration role or a role that may read every table, never as an application connection role. Its `objects` name the new bucket, with the list-and-get credential of step 2. Point the paused job at the new file, and leave the old file as it is, so that a reopen can point the job back at it.
+
+   **Pass:** the freeze record has the backup's settings line, the job's configuration names the new file, and the job is still paused.
+
+**To go back instead**, reopen the old provider as at the end of [step 6](#6-freeze-the-old-provider), and drop the new database before you try again. That loses the checks' writes above, and only those; nothing on the old provider needs them, and the private directory still notes the export check.
 
 ## 11. Open the new provider: the write-enable checkpoint
 
 This is the point of no return. Pass it only after step 10 passes and you accept the move.
 
 1. Open the new host to the public: admit everyone in its firewall or proxy, and change the canonical host's DNS records to the new provider, still at TTL 300. Where the canonical name reaches a proxy or CDN that stays in place, switch its upstream to the new host instead of the records. Record the time in the move record: it is the write-enable checkpoint.
-2. Enable the new provider's schedulers and leave the old ones disabled. Two schedulers must never call different databases for the same magazine. Start the outbox drain at one call a minute with `?limit=1` and no overlap, as in the [outbox drain runbook](../outbox-drain.md), and the publication worker on its agreed schedule. Resume the scheduled independent backup against the new database.
+2. Enable the new provider's schedulers and leave the old ones disabled. Two schedulers must never call different databases for the same magazine. Start the outbox drain at one call a minute with `?limit=1` and no overlap, as in the [outbox drain runbook](../outbox-drain.md), and the publication worker on its agreed schedule. Resume the scheduled independent backup, which step 10 item 5 pointed at the new database and bucket.
 3. Tell the owner they can edit again.
 
 ```sh
@@ -449,5 +491,14 @@ From the checkpoint on, going back is a reverse provider exit, run with this run
 
 1. Watch health, logs, scheduler results and subscriptions for at least one full day.
 2. Raise the DNS TTL back to its original value.
-3. Keep the old provider in maintenance, with its application role locked out, and keep its final backup set, until the owner approves decommissioning. Then delete the old resources with operator confirmation, as in the [Preview teardown](../reader-lab-preview.md#rollback-and-teardown). Revoke the old credentials and remove the old schedulers.
-4. Record the move: dates, both providers, the revision and image, the backup set name, the freeze time, the count comparison result, the media check result and the write-enable checkpoint time. Record no credentials, object keys or personal data.
+3. **Take the first independent backup of the new provider**, with the job's new source file of step 10 item 5, which names the new database and the new bucket:
+
+   ```sh
+   corepack pnpm --filter web backup:create --directory /absolute/private/backup-staging < /absolute/private/backup-source-new.json
+   corepack pnpm --filter web backup:verify --directory '/absolute/private/backup-staging/backup-<id>'
+   ```
+
+   From the release that records backup runs (blog-0046.3), the `DATABASE_URL` of the shell you run it from names the new database, as in step 7. Copy the set to independent storage as the [backup runbook](../backup-restore.md#run-the-independent-backup) says, outside the accounts of the new database and object-storage providers. **Pass:** both commands exit `0`. Record the set name in the move record as the first backup of the new provider.
+
+4. **Decommission the old provider** only once the move record holds the set name of item 3. Without it, stop: delete nothing of the old provider. Keep the old provider in maintenance, with its application connection roles locked out, and keep its final backup set, until the owner approves decommissioning. Then delete the old resources with operator confirmation, as in the [Preview teardown](../reader-lab-preview.md#rollback-and-teardown). Revoke the old credentials and remove the old schedulers.
+5. Record the move: dates, both providers, the revision and image, the final backup set name of step 7, the freeze time, the count comparison result, the media check result, the content kinds and the export check of step 10, the set name of the first backup of the new provider, and the write-enable checkpoint time. Record no credentials, object keys or personal data.

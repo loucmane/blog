@@ -13,10 +13,13 @@
 #
 # It reads each database in one read-only transaction and changes nothing. On each side it lists
 # the tables first and reads only those, so a table that is missing on one side is reported as
-# missing, and the inventory goes on with the others. It writes its files into the given private
-# directory, which it creates when needed, and prints report.txt. The report's last line is the
-# verdict: "STOP: ...; escalate: see blog-0046.9", or "Inventory complete. ...". Without one of
-# those lines the inventory did not complete, and no file it left is a result.
+# missing, and the inventory goes on with the others. Each run writes its files into a new private
+# directory of its own inside the given one, which it creates when needed. The run's directory is
+# named after its start time and process ID, and mkdir fails when it exists, so two runs never
+# share a file, and a run's verdict comes from its own files only. The run prints its directory,
+# then its report.txt. The report's last line is the verdict: "STOP: ...; escalate: see
+# blog-0046.9", or "Inventory complete. ...". Without one of those lines the inventory did not
+# complete, and no file it left is a result.
 set -euo pipefail
 umask 077
 
@@ -24,10 +27,12 @@ umask 077
 # by content. The SQL below names the same four tables.
 subscriber_tables='subscribers|subscriber_consents|subscription_events|subscription_tokens'
 
-directory=${1:?usage: bash restore-inventory.sh /absolute/private/directory}
-mkdir -p "$directory"
+parent=${1:?usage: bash restore-inventory.sh /absolute/private/directory}
+mkdir -p "$parent"
+directory="$parent/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+mkdir "$directory"
 cd "$directory"
-rm -f report.txt
+echo "Run directory: $directory"
 
 # Prints the inventory of the database that libpq service $1 names: a "database|..." line that
 # identifies it, "table|<name>" for each table of schema public, "row|<name>|<key>" for each row of

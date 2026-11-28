@@ -1,10 +1,10 @@
 # Rehearse a rollback locally
 
-**Status:** Procedure and script; the recorded run passed on 2026-11-26 at revision `e4065fd`, with 30 tables fingerprinted (evidence in docs/worklog/blog-0046.6.md)
+**Status:** Procedure and script; the recorded run passed on 2026-11-26 at revision `e4065fd`, with 30 tables fingerprinted. Each run now has a Compose project of its own, and that script change awaits a new recorded run (evidence in docs/worklog/blog-0046.6.md)
 
-**Updated:** 2026-11-26
+**Updated:** 2026-11-28
 
-This rehearses the rollback paths of the [deployment runbook](deployment.md) on the disposable Compose fixtures, with synthetic data only. One command, `packages/web/scripts/rollback-rehearsal.mjs`, runs every step against a fresh `blog-rollback-rehearsal` Compose project and stops at the first failure:
+This rehearses the rollback paths of the [deployment runbook](deployment.md) on the disposable Compose fixtures, with synthetic data only. One command, `packages/web/scripts/rollback-rehearsal.mjs`, runs every step against a fresh Compose project of the run's own, `blog-rollback-rehearsal-<run id>`, and stops at the first failure:
 
 | Step                                                                              | What it proves                                                                                                         | Runbook                                                            |
 | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -32,6 +32,8 @@ The script passes configuration to containers through the environment, never in 
 
 The script claims the fixture database before it changes anything. In one transaction, under an advisory lock, it checks the database's catalogs. No schema other than the system ones may hold a table, view, sequence, index, function or type. No extension other than `plpgsql`, no large object, no event trigger and no earlier claim may exist. Then it records its run in the database comment. It reads that comment back through `127.0.0.1:25442`. That proves the loopback port reaches the same database that Compose runs: a Docker context or `DOCKER_HOST` that points at another daemon makes it stop. A second rehearsal against the same fixture finds the claim and stops too.
 
+Each run has a Compose project of its own, which every command below names, so a run's `down --volumes` removes only its own fixtures, never another run's. Two runs cannot share the loopback ports either: while one runs, the second run's `up` stops with `port is already allocated`, and its teardown leaves the first run's fixtures alone.
+
 ## Run it
 
 From the repository root of the reviewed checkout, choose the two revisions. The previous revision is the last known-good release. For a local rehearsal, the parent commit works if it has the container build (`41e702f` or later):
@@ -56,20 +58,19 @@ git worktree remove "$previous_tree/checkout"
 rmdir "$previous_tree"
 ```
 
-Start empty fixtures. The first command removes any earlier rehearsal volumes; the script refuses a database that holds anything or that another run claimed:
+Name this run's Compose project after its start time and the shell's process ID, then start empty fixtures in it. The project is new, so there is nothing to remove first, and the script still refuses a database that holds anything or that another run claimed:
 
 ```sh
+project="blog-rollback-rehearsal-$(date -u +%Y%m%d%H%M%S)-$$"
 docker compose --file packages/web/tests/content/docker-compose.yml \
-  --project-name blog-rollback-rehearsal down --volumes
-docker compose --file packages/web/tests/content/docker-compose.yml \
-  --project-name blog-rollback-rehearsal up --detach --wait postgres s3-primary
+  --project-name "$project" up --detach --wait postgres s3-primary
 ```
 
 Run the rehearsal:
 
 ```sh
 node packages/web/scripts/rollback-rehearsal.mjs \
-  "magazine:$current" "$current" "magazine:$previous" "$previous"
+  "magazine:$current" "$current" "magazine:$previous" "$previous" "$project"
 ```
 
 Expected output. The counts come from the North House seed, and the 30 tables are every table that migrations 0001 to 0010 create. The JSON summary is the evidence record; it contains no credentials or content:
@@ -87,7 +88,7 @@ PASS previous release serves the seeded stories, feed and owner sign-in on the c
 PASS rollback rehearsal
 {
   "status": "passed",
-  "project": "blog-rollback-rehearsal",
+  "project": "blog-rollback-rehearsal-<run id>",
   "startedAt": "<UTC timestamp>",
   "finishedAt": "<UTC timestamp>",
   "current": { "revision": "<current>", "image": "sha256:<id>" },
@@ -112,11 +113,11 @@ PASS rollback rehearsal
 }
 ```
 
-The real output prints the JSON summary across more lines. Then remove the fixtures, even after a failure:
+The real output prints the JSON summary across more lines. Then remove this run's fixtures, even after a failure:
 
 ```sh
 docker compose --file packages/web/tests/content/docker-compose.yml \
-  --project-name blog-rollback-rehearsal down --volumes
+  --project-name "$project" down --volumes
 ```
 
 ## If a step fails
@@ -125,12 +126,13 @@ The command exits 1 and prints `FAIL rollback rehearsal: <step>: <reason>`. It s
 
 ```sh
 docker compose --file packages/web/tests/content/docker-compose.yml \
-  --project-name blog-rollback-rehearsal exec postgres \
+  --project-name "$project" exec postgres \
   psql --username=task42 --dbname=magazine --command='SELECT id FROM content_schema_migrations ORDER BY id'
 ```
 
-- **`Start from an empty database`:** the fixture database holds an object in some schema, or another run has claimed it. Remove the project with `down --volumes` and start it again.
-- **`does not reach the blog-rollback-rehearsal PostgreSQL service`:** the Docker CLI talks to another daemon, through a Docker context or `DOCKER_HOST`, or another PostgreSQL holds port 25442 on this host. Use the local daemon and free the port.
+- **`up` stops with `port is already allocated`:** another rehearsal, content integration or the container smoke holds the loopback ports. Remove this run's project with `down --volumes`, wait until the other run is done, and start again with a new project name. Never remove another run's project.
+- **`Start from an empty database`:** the fixture database holds an object in some schema, or another run has claimed it. Remove this run's project with `down --volumes`, and start again with a new project name.
+- **`does not reach the blog-rollback-rehearsal-<run id> PostgreSQL service`:** the Docker CLI talks to another daemon, through a Docker context or `DOCKER_HOST`, or another PostgreSQL holds port 25442 on this host. Use the local daemon and free the port.
 - **`is not labelled with revision`:** rebuild that image with the matching `REVISION`.
 - **A rollback step reports pending migrations, changed row counts or `Table contents changed`:** the down file does not reverse exactly its own migration. `Table contents changed` names each table whose rows differ even when the counts match. Tables outside the drill's fixed list of names appear as SHA-256 labels. Fix the down file in a reviewed change, and treat the migration's runbook row as unverified until the rehearsal passes.
 - **`ran although privacy history exists`, or the refusal step reports changed tables or `changed the migration ledger`:** the refusal is broken. Do not deploy, because production privacy history depends on it.
@@ -140,11 +142,11 @@ Keep the failure output with the evidence. A later pass does not erase it.
 
 ## Run the down files by hand
 
-To watch the 0010 down file without the script, use a fresh fixture, as in [Run it](#run-it). Apply the migrations first: the down file needs the tables they create. Export `DATABASE_URL` so that `docker run --env DATABASE_URL` passes it on without putting it in an argument. The fixture password is in `packages/web/tests/content/docker-compose.yml`:
+To watch the 0010 down file without the script, use a fresh fixture in a project of its own, with `project` set and the fixtures started as in [Run it](#run-it). Apply the migrations first: the down file needs the tables they create. Export `DATABASE_URL` so that `docker run --env DATABASE_URL` passes it on without putting it in an argument. The fixture password is in `packages/web/tests/content/docker-compose.yml`:
 
 ```sh
 export DATABASE_URL='postgresql://task42:<fixture password>@postgres/magazine'
-docker run --rm --read-only --network blog-rollback-rehearsal_default --env DATABASE_URL \
+docker run --rm --read-only --network "${project}_default" --env DATABASE_URL \
   "magazine:$current" node scripts/migrate.mjs --apply --environment production
 ```
 
@@ -154,7 +156,7 @@ With no privacy events, the 0010 down file applies:
 
 ```sh
 docker compose --file packages/web/tests/content/docker-compose.yml \
-  --project-name blog-rollback-rehearsal exec -T postgres \
+  --project-name "$project" exec -T postgres \
   psql --no-psqlrc --variable=ON_ERROR_STOP=1 --username=task42 --dbname=magazine \
   --file=- < packages/web/migrations/0010_subscriber_privacy_events.down.sql
 echo "psql exit $?"
@@ -176,10 +178,10 @@ psql exit 0
 Apply it again, then plant a synthetic subscriber with a consent, a confirmation and an export event. These are the rows the script plants:
 
 ```sh
-docker run --rm --read-only --network blog-rollback-rehearsal_default --env DATABASE_URL \
+docker run --rm --read-only --network "${project}_default" --env DATABASE_URL \
   "magazine:$current" node scripts/migrate.mjs --apply --environment production
 docker compose --file packages/web/tests/content/docker-compose.yml \
-  --project-name blog-rollback-rehearsal exec -T postgres \
+  --project-name "$project" exec -T postgres \
   psql --no-psqlrc --variable=ON_ERROR_STOP=1 --single-transaction \
   --username=task42 --dbname=magazine --file=- <<'SQL'
 INSERT INTO subscribers (id, email_canonical, status, created_at, updated_at, confirmed_at)
@@ -205,7 +207,7 @@ CONTEXT:  PL/pgSQL function inline_code_block line 4 at RAISE
 psql exit 3
 ```
 
-Down files without their own `BEGIN` need `--single-transaction`, as in the [migration rollback runbook](migration-rollback.md#run-a-down-file). Remove the fixture with `down --volumes` when you are done.
+Down files without their own `BEGIN` need `--single-transaction`, as in the [migration rollback runbook](migration-rollback.md#run-a-down-file). Remove the fixture with `down --volumes` and `--project-name "$project"` when you are done.
 
 ## Record the evidence
 

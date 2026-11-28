@@ -6,7 +6,7 @@ const current = { image: 'magazine:current', revision: 'a'.repeat(40) }
 const previous = { image: 'magazine:previous', revision: 'b'.repeat(40) }
 const currentId = `sha256:${'c'.repeat(64)}`
 const previousId = `sha256:${'d'.repeat(64)}`
-const project = 'blog-rollback-rehearsal'
+const project = 'blog-rollback-rehearsal-20261128120000-4242'
 const story = '/stories/the-long-table-a-field-guide-to-the-north-house-kitchen'
 const refusing = '0010_subscriber_privacy_events'
 const later = '9999_synthetic_later'
@@ -47,6 +47,7 @@ function fixture({
   migrationTables = {},
   reachesFixture = true,
   refuses = true,
+  runProject = project,
 } = {}) {
   const state = {
     claim: claimedBefore,
@@ -141,7 +142,7 @@ function fixture({
       const metadata = images[args.at(-1)]
       return metadata ? ok(JSON.stringify(metadata)) : { status: 1, stdout: '', stderr: '' }
     }
-    if (args[0] === 'network') return ok(`${project}\n`)
+    if (args[0] === 'network') return ok(`${args.at(-1).replace(/_default$/, '')}\n`)
     if (args[0] === 'port') return ok(`127.0.0.1:${ports.get(args[1])}\n`)
     if (args[0] === 'container') return ok()
     if (args[0] === 'run') return runContainer(args)
@@ -217,6 +218,7 @@ function fixture({
     options: {
       current,
       previous,
+      project: runProject,
       docker,
       database,
       fetcher,
@@ -239,6 +241,22 @@ const migrationRuns = (docker) =>
   calls(docker)
     .filter(({ args }) => args.includes('scripts/migrate.mjs'))
     .map(({ args }) => (args.includes('--apply') ? 'apply' : 'dry run'))
+
+/** The Compose projects and networks that a run's Docker calls name, and its Compose commands. */
+function composeTargets(docker) {
+  const projects = new Set()
+  const networks = new Set()
+  const commands = new Set()
+  for (const { args } of calls(docker)) {
+    if (args[0] === 'compose') {
+      projects.add(args[args.indexOf('--project-name') + 1])
+      commands.add(args[args.indexOf('--project-name') + 2])
+    }
+    if (args[0] === 'run') networks.add(args[args.indexOf('--network') + 1])
+    if (args[0] === 'network') networks.add(args.at(-1))
+  }
+  return { projects: [...projects], networks: [...networks], commands: [...commands] }
+}
 
 function expectEveryContainerRemoved(docker) {
   const created = calls(docker)
@@ -289,7 +307,16 @@ describe('local rollback rehearsal', () => {
     // The fixture is claimed in one transaction, and the loopback port reaches the claimed database.
     const [claimRun] = claimRuns(options.docker)
     expect(claimRun.args.slice(-2)).toEqual(['--single-transaction', '--file=-'])
-    expect(state.claim).toMatch(/^blog-rollback-rehearsal [0-9a-f-]{36}$/)
+    expect(state.claim).toMatch(new RegExp(`^${project} [0-9a-f-]{36}$`))
+    expect(claimRun.options.input).toContain(`pg_advisory_xact_lock(hashtext('${project}'))`)
+
+    // Every Compose command and container uses this run's project, and the script tears down no
+    // Compose service: it only removes the containers that it started.
+    expect(composeTargets(options.docker)).toEqual({
+      projects: [project],
+      networks: [`${project}_default`],
+      commands: ['exec'],
+    })
     expect(options.database).toHaveBeenCalledWith(loopbackUrl)
     expect(loopback.close).toHaveBeenCalledOnce()
     expect(options.log.mock.calls.flat()).toEqual(
@@ -377,6 +404,43 @@ describe('local rollback rehearsal', () => {
     }
     expect(options.docker).not.toHaveBeenCalled()
     expect(options.database).not.toHaveBeenCalled()
+  })
+
+  it('refuses a missing or malformed Compose project before contacting Docker', async () => {
+    const { options } = fixture()
+    for (const name of [
+      undefined,
+      'blog-rollback-rehearsal',
+      'blog-rollback-rehearsal-',
+      'blog-rollback-rehearsal-Run1',
+      "blog-rollback-rehearsal-1'; SELECT 1; --",
+      `blog-rollback-rehearsal-${'1'.repeat(41)}`,
+      'other-project-1',
+    ]) {
+      await expect(runRollbackRehearsal({ ...options, project: name })).rejects.toThrow(
+        /^Usage: .+ PREVIOUS_REVISION PROJECT$/,
+      )
+    }
+    expect(options.docker).not.toHaveBeenCalled()
+    expect(options.database).not.toHaveBeenCalled()
+  })
+
+  it('keeps two runs to their own Compose projects', async () => {
+    const first = fixture({ runProject: 'blog-rollback-rehearsal-20261128120000-1111' })
+    const second = fixture({ runProject: 'blog-rollback-rehearsal-20261128120000-2222' })
+    const [one, two] = await Promise.all([
+      runRollbackRehearsal(first.options),
+      runRollbackRehearsal(second.options),
+    ])
+
+    expect([one.project, two.project]).toEqual([first.options.project, second.options.project])
+    for (const { options } of [first, second]) {
+      expect(composeTargets(options.docker)).toEqual({
+        projects: [options.project],
+        networks: [`${options.project}_default`],
+        commands: ['exec'],
+      })
+    }
   })
 
   it('refuses an image labelled with another revision', async () => {
@@ -528,7 +592,7 @@ describe('Compose PostgreSQL tools for the rehearsal backup', () => {
   it('runs pg_dump in the Compose service with the database name and no password', async () => {
     const archive = Buffer.from('synthetic archive')
     const docker = vi.fn(() => ({ status: 0, stdout: archive, stderr: Buffer.alloc(0) }))
-    const tool = composePostgresTool(docker)
+    const tool = composePostgresTool(project, docker)
     const url = new URL('postgresql://task42@127.0.0.1:25442/magazine')
     url.password = fixturePassword
 

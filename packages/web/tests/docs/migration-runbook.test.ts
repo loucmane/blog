@@ -1,9 +1,10 @@
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
@@ -568,54 +569,121 @@ interface InventoryRun {
   readonly status: number | null
   readonly stdout: string
   readonly stderr: string
-  /** The report.txt that the run left, or undefined when it left none. */
+  /** The run's own directory, which its first line names, or undefined when it named none. */
+  readonly directory: string | undefined
+  /** The report.txt in the run's directory, or undefined when the run left none. */
   readonly report: string | undefined
 }
 
+type InventoryServices = Readonly<
+  Record<'magazine-old' | 'magazine-new', readonly string[] | undefined>
+>
+
 /**
- * Runs restore-inventory.sh with a stand-in for psql: a shell function that prints the inventory
- * given for each libpq service, and fails as psql does for a service without one. The output
- * directory starts with a stale report.txt, which a run must replace or remove.
+ * A stand-in for psql: a shell function that prints the inventory in $STAND_IN for each libpq
+ * service, and fails as psql does for a service without one. While $STAND_IN/hold exists, it holds
+ * magazine-new's inventory back, for up to four seconds, and leaves $STAND_IN/held, so that a test
+ * can run another inventory in between.
  */
-async function runInventory(
-  services: Readonly<Record<'magazine-old' | 'magazine-new', readonly string[] | undefined>>,
-): Promise<InventoryRun> {
-  const directory = await mkdtemp(path.join(tmpdir(), 'restore-inventory-'))
-  try {
-    for (const [service, lines] of Object.entries(services)) {
-      if (lines) await writeFile(path.join(directory, service), `${lines.join('\n')}\n`)
-    }
-    const output = path.join(directory, 'inventory')
-    await mkdir(output)
-    await writeFile(path.join(output, 'report.txt'), 'Inventory complete. Rows to account for: 0\n')
-    const standIn = [
-      'psql() {',
-      '  cat > /dev/null',
-      '  case "$1" in',
-      '    --dbname=service=magazine-old) file="$STAND_IN/magazine-old" ;;',
-      '    --dbname=service=magazine-new) file="$STAND_IN/magazine-new" ;;',
-      '    *) return 2 ;;',
-      '  esac',
-      '  [ -f "$file" ] || return 2',
-      '  cat "$file"',
-      '}',
-      'export -f psql',
-      'exec bash "$0" "$1"',
-    ].join('\n')
-    const result = spawnSync('bash', ['-c', standIn, inventoryScript, output], {
-      encoding: 'utf8',
-      env: { ...process.env, STAND_IN: directory },
-      stdio: ['ignore', 'pipe', 'pipe'],
+const psqlStandIn = [
+  'psql() {',
+  '  cat > /dev/null',
+  '  case "$1" in',
+  '    --dbname=service=magazine-old) file="$STAND_IN/magazine-old" ;;',
+  '    --dbname=service=magazine-new) file="$STAND_IN/magazine-new" ;;',
+  '    *) return 2 ;;',
+  '  esac',
+  '  if [ "$1" = --dbname=service=magazine-new ] && [ -e "$STAND_IN/hold" ]; then',
+  '    : > "$STAND_IN/held"',
+  '    for _ in $(seq 200); do [ -e "$STAND_IN/hold" ] || break; sleep 0.02; done',
+  '  fi',
+  '  [ -f "$file" ] || return 2',
+  '  cat "$file"',
+  '}',
+  'export -f psql',
+  'exec bash "$0" "$1"',
+].join('\n')
+
+/** Writes the stand-in inventory of each libpq service into a new directory, `root/name`. */
+async function standInServices(
+  root: string,
+  name: string,
+  services: InventoryServices,
+): Promise<string> {
+  const directory = path.join(root, name)
+  await mkdir(directory)
+  for (const [service, lines] of Object.entries(services)) {
+    if (lines) await writeFile(path.join(directory, service), `${lines.join('\n')}\n`)
+  }
+  return directory
+}
+
+/** Runs restore-inventory.sh on `output`, with the psql stand-in that reads `services`. */
+async function startInventory(services: string, output: string): Promise<InventoryRun> {
+  const child = spawn('bash', ['-c', psqlStandIn, inventoryScript, output], {
+    env: { ...process.env, STAND_IN: services },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    stdout += chunk
+  })
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr += chunk
+  })
+  const status = await new Promise<number | null>((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', (code) => {
+      resolve(code)
     })
-    const report = path.join(output, 'report.txt')
-    return {
-      status: result.status,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      report: existsSync(report) ? await readFile(report, 'utf8') : undefined,
-    }
+  })
+  const directory = /^Run directory: (.+)$/m.exec(stdout)?.[1]
+  const report = directory === undefined ? undefined : path.join(directory, 'report.txt')
+  return {
+    status,
+    stdout,
+    stderr,
+    directory,
+    report: report !== undefined && existsSync(report) ? await readFile(report, 'utf8') : undefined,
+  }
+}
+
+/** Waits until `file` exists, for up to four seconds. */
+async function waitForFile(file: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (existsSync(file)) return
+    await delay(20)
+  }
+  throw new Error(`${file} did not appear`)
+}
+
+/** What a run printed after the line that names its directory. */
+function printedReport(run: InventoryRun): string {
+  return run.stdout.slice(run.stdout.indexOf('\n') + 1)
+}
+
+const earlierReport = 'Inventory complete. Rows to account for: 0\n'
+
+/**
+ * Runs restore-inventory.sh once, with the psql stand-in. The output directory already holds an
+ * earlier run's directory and report, which the run must leave as they are: it writes into a new
+ * directory of its own inside the output directory.
+ */
+async function runInventory(services: InventoryServices): Promise<InventoryRun> {
+  const root = await mkdtemp(path.join(tmpdir(), 'restore-inventory-'))
+  try {
+    const output = path.join(root, 'inventory')
+    const earlier = path.join(output, 'run-earlier')
+    await mkdir(earlier, { recursive: true })
+    await writeFile(path.join(earlier, 'report.txt'), earlierReport)
+    const run = await startInventory(await standInServices(root, 'services', services), output)
+    expect(run.directory && path.dirname(run.directory)).toBe(output)
+    expect(run.directory).not.toBe(earlier)
+    expect(await readFile(path.join(earlier, 'report.txt'), 'utf8')).toBe(earlierReport)
+    return run
   } finally {
-    await rm(directory, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true })
   }
 }
 
@@ -928,7 +996,8 @@ describe('restore inventory', () => {
     })
     expect(run.status).toBe(0)
     expect(run.report).toBe('Inventory complete. Rows to account for: 0\n')
-    expect(run.stdout).toBe(run.report)
+    expect(run.stdout).toMatch(/^Run directory: \/.+\/inventory\/run-\d{8}T\d{6}Z-\d+\n/)
+    expect(printedReport(run)).toBe(run.report)
   })
 
   it('lists by key each row that only the frozen source has, and stops for none of them', async () => {
@@ -1051,6 +1120,52 @@ describe('restore inventory', () => {
         '',
       ].join('\n'),
     )
+  })
+
+  it('keeps each verdict to its own run when two runs overlap in one directory', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'restore-inventory-'))
+    try {
+      const output = path.join(root, 'inventory')
+      // The first run must stop: the frozen source has a subscription event that the copy lacks.
+      const first = await standInServices(root, 'first', {
+        'magazine-old': inventoryLines('damaged', { subscription_events: ['event-1', 'event-2'] }),
+        'magazine-new': inventoryLines('restored', { subscription_events: ['event-1'] }),
+      })
+      // The second run compares two other databases, which hold the same rows.
+      const second = await standInServices(root, 'second', {
+        'magazine-old': inventoryLines('damaged-twin', { subscription_events: ['event-1'] }),
+        'magazine-new': inventoryLines('restored-twin', { subscription_events: ['event-1'] }),
+      })
+      // The first run reads the frozen source, then waits for its copy while the second runs.
+      await writeFile(path.join(first, 'hold'), '')
+      const running = startInventory(first, output)
+      await waitForFile(path.join(first, 'held'))
+      const overlapping = await startInventory(second, output)
+      await rm(path.join(first, 'hold'))
+      const held = await running
+
+      const verdict = (run: InventoryRun) => run.stdout.trimEnd().split('\n').at(-1)
+      expect([verdict(held), verdict(overlapping)]).toEqual([
+        `STOP: the frozen source has subscriber rows that the restored copy lacks; ${escalate}`,
+        'Inventory complete. Rows to account for: 0',
+      ])
+      expect([held.status, overlapping.status]).toEqual([0, 0])
+      expect(held.report).toBe(
+        [
+          'only in the frozen source: subscription_events ["event-2"]',
+          `STOP: the frozen source has subscriber rows that the restored copy lacks; ${escalate}`,
+          '',
+        ].join('\n'),
+      )
+      expect(printedReport(held)).toBe(held.report)
+      expect(overlapping.report).toBe('Inventory complete. Rows to account for: 0\n')
+      expect(held.directory).not.toBe(overlapping.directory)
+      expect((await readdir(output)).sort()).toEqual(
+        [held.directory, overlapping.directory].map((run) => path.basename(run ?? '')).sort(),
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   it('leaves no verdict when an inventory fails, stops short or names the same database', async () => {

@@ -13,16 +13,12 @@ import { runLabSeed } from './lab-seed.mjs'
 import { registerApplicationModules } from './subscribers.mjs'
 
 const usage =
-  'Usage: node packages/web/scripts/rollback-rehearsal.mjs CURRENT_IMAGE CURRENT_REVISION PREVIOUS_IMAGE PREVIOUS_REVISION'
-const project = 'blog-rollback-rehearsal'
-const network = `${project}_default`
-const compose = [
-  'compose',
-  '--file',
-  fileURLToPath(new URL('../tests/content/docker-compose.yml', import.meta.url)),
-  '--project-name',
-  project,
-]
+  'Usage: node packages/web/scripts/rollback-rehearsal.mjs CURRENT_IMAGE CURRENT_REVISION PREVIOUS_IMAGE PREVIOUS_REVISION PROJECT'
+// Each run has a Compose project of its own, blog-rollback-rehearsal-<run id>, so that one run's
+// fixtures and teardown never touch another run's.
+const projectPattern = /^blog-rollback-rehearsal-[a-z0-9][a-z0-9-]{0,39}$/
+const composeFile = fileURLToPath(new URL('../tests/content/docker-compose.yml', import.meta.url))
+const compose = (project) => ['compose', '--file', composeFile, '--project-name', project]
 const revisionPattern = /^[0-9a-f]{40}$/
 const revisionLabel = 'org.opencontainers.image.revision'
 const refusingMigration = '0010_subscriber_privacy_events'
@@ -94,7 +90,7 @@ try {
  * any object in a schema other than the system ones, any extension but plpgsql, a large object, an
  * event trigger or an earlier claim, and then records this run's claim as the database comment.
  */
-function fixtureClaim(claim) {
+function fixtureClaim(project, claim) {
   const userSchema = "n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'"
   return `SELECT pg_advisory_xact_lock(hashtext('${project}'));
 DO $claim$
@@ -161,17 +157,20 @@ function databaseUrl(host) {
   return url.href
 }
 
-/** Runs pg_dump or pg_restore inside the Compose PostgreSQL 18 service, so the host needs neither. */
-export function composePostgresTool(docker = dockerCommand) {
+/**
+ * Runs pg_dump or pg_restore inside the PostgreSQL 18 service of the run's Compose project, so the
+ * host needs neither.
+ */
+export function composePostgresTool(project, docker = dockerCommand) {
   return async (command, args, url) => {
     const database = url ? decodeURIComponent(new URL(url).pathname.slice(1)) : undefined
     const connection = database
       ? [`--username=${databaseUser}`, ...(command === 'pg_dump' ? [`--dbname=${database}`] : [])]
       : []
-    const result = docker([...compose, 'exec', '-T', 'postgres', command, ...connection, ...args], {
-      binary: true,
-      timeout: 300_000,
-    })
+    const result = docker(
+      [...compose(project), 'exec', '-T', 'postgres', command, ...connection, ...args],
+      { binary: true, timeout: 300_000 },
+    )
     if (result.status !== 0) throw new RehearsalError('A PostgreSQL tool failed in Compose.')
     return result.stdout
   }
@@ -243,7 +242,7 @@ function validRelease(release) {
   )
 }
 
-function runArguments(name, environment) {
+function runArguments(name, network, environment) {
   return [
     'run',
     '--name',
@@ -367,6 +366,7 @@ async function waitForRelease(fetcher, origin, revision, readyForMs, pause) {
 export async function runRollbackRehearsal({
   current,
   previous,
+  project,
   docker = dockerCommand,
   database = loopbackDatabase,
   fetcher = fetch,
@@ -377,9 +377,16 @@ export async function runRollbackRehearsal({
   log = console.log,
   now = () => new Date(),
 }) {
-  if (!validRelease(current) || !validRelease(previous) || current.revision === previous.revision) {
+  if (
+    !validRelease(current) ||
+    !validRelease(previous) ||
+    current.revision === previous.revision ||
+    typeof project !== 'string' ||
+    !projectPattern.test(project)
+  ) {
     throw new RehearsalError(usage)
   }
+  const network = `${project}_default`
   const id = randomUUID()
   const claim = `${project} ${id}`
   const containers = []
@@ -395,7 +402,8 @@ export async function runRollbackRehearsal({
     return name
   }
   const runOneOff = (purpose, imageId, command, environment = {}, timeout = 120_000) => {
-    const result = docker([...runArguments(container(purpose), environment), imageId, ...command], {
+    const name = container(purpose)
+    const result = docker([...runArguments(name, network, environment), imageId, ...command], {
       environment,
       timeout,
     })
@@ -416,7 +424,7 @@ export async function runRollbackRehearsal({
   const psql = (options, input) =>
     docker(
       [
-        ...compose,
+        ...compose(project),
         'exec',
         '-T',
         'postgres',
@@ -469,7 +477,13 @@ export async function runRollbackRehearsal({
   const startRelease = (purpose, imageId, environment) => {
     const name = container(purpose)
     const started = docker(
-      [...runArguments(name, environment), '--detach', '--publish', '127.0.0.1::3000', imageId],
+      [
+        ...runArguments(name, network, environment),
+        '--detach',
+        '--publish',
+        '127.0.0.1::3000',
+        imageId,
+      ],
       { environment },
     )
     if (started.status !== 0) throw new RehearsalError(`The ${purpose} release did not start.`)
@@ -502,7 +516,7 @@ export async function runRollbackRehearsal({
     }
 
     stage = 'Claim the fixture database'
-    const claimed = psql(['--single-transaction', '--file=-'], fixtureClaim(claim))
+    const claimed = psql(['--single-transaction', '--file=-'], fixtureClaim(project, claim))
     if (claimed.status === 3 && String(claimed.stderr).includes(notEmpty)) {
       throw new RehearsalError(`Start from an empty database: remove ${project} with --volumes.`)
     }
@@ -582,7 +596,7 @@ export async function runRollbackRehearsal({
     const backupSet = await backup({
       databaseUrl: databaseUrl(loopbackPostgres),
       objects: hostObjects,
-      tools: composePostgresTool(docker),
+      tools: composePostgresTool(project, docker),
     })
     if (backupSet?.originals !== before.media_assets) {
       throw new RehearsalError('The verified backup does not hold every media original.')
@@ -711,12 +725,13 @@ if (
   existsSync(process.argv[1]) &&
   realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const [currentImage, currentRevision, previousImage, previousRevision, ...extra] =
+  const [currentImage, currentRevision, previousImage, previousRevision, project, ...extra] =
     process.argv.slice(2)
   try {
     await runRollbackRehearsal({
       current: extra.length === 0 ? { image: currentImage, revision: currentRevision } : undefined,
       previous: { image: previousImage, revision: previousRevision },
+      project,
     })
   } catch (error) {
     const message = error instanceof RehearsalError ? error.message : 'Unexpected runner error.'
