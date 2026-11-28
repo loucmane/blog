@@ -115,7 +115,7 @@ Record names, versions and settings, never secret values:
 
 - **Media:** bucket, endpoint, region, object count and size, versioning. Originals are listed in `media_assets`; renditions in `media_renditions` can be rebuilt.
 - **Configuration:** every variable the deployment sets, against the [central environment table](../reader-lab-preview.md#complete-environment-table).
-- **Scheduled jobs:** the callers of `POST /api/internal/publication-jobs` and `POST /api/internal/outbox/drain` ([outbox drain runbook](../outbox-drain.md)): where each runs, its schedule and its credential reference. Also the scheduled independent backup, if one runs: how to pause it, and the private source file that it runs with ([backup runbook](../backup-restore.md#run-the-independent-backup)).
+- **Scheduled jobs:** the callers of `POST /api/internal/publication-jobs` and `POST /api/internal/outbox/drain` ([outbox drain runbook](../outbox-drain.md)): where each runs, its schedule and its credential reference. Also the scheduled independent backup, if one runs: its schedule, how to pause it, and the private source file that it runs with ([backup runbook](../backup-restore.md#run-the-independent-backup)).
 - **Export check:** agree with the owner which subscriber they export in step 10, by an address that the owner holds, preferably their own subscription. Record only that the owner holds one, never the address. When subscribers exist but the owner holds none of their addresses, the owner subscribes their own address with the public form now and confirms it, so that the copy holds it.
 - **Redirects:** HTTP to HTTPS and `www` to the canonical host at the provider or proxy. The application keeps its own: `/blog/:slug` to `/stories/:slug` in `next.config.ts`, and slug history in the `slug_redirects` table.
 - **Cache:** any CDN in front of the origin, its cache rules and how to purge it.
@@ -139,9 +139,22 @@ Build the new deployment's environment from the central table. The operator re-p
 
 ## 4. Rehearse the move
 
-At least once before the real cutover, run steps 7 to 10 on a copy, without freezing the old provider. Copy the latest data with steps 7 to 9, and measure how long the database copy takes; that sets the freeze window. Run step 10 on the copy in full, with the new host closed to the public. Then rehearse the lockout on the new database: run items 5 to 7 of step 6 with `magazine-new`, the new provider's application connection roles (as in step 1) and `magazine-new-app` in place of the old names, plus a pooled service when the new provider has a pooler. Record any provider or monitoring role that the check lists there, as in step 1. Undo the rehearsal's freeze record as in the reopen at the end of step 6, and check that `magazine-new-app` connects again. Both procedures are then known to work on the new provider. Drop and recreate the new database so cutover starts empty.
+At least once before the real cutover, run steps 7 to 10 on a copy, without freezing the old provider. Copy the latest data with steps 7 to 9, and measure how long the database copy takes; that sets the freeze window. Run step 10 on the copy with the new host closed to the public, in full apart from the two items below. Then rehearse the lockout on the new database: run items 5 to 7 of step 6 with `magazine-new`, the new provider's application connection roles (as in step 1) and `magazine-new-app` in place of the old names, plus a pooled service when the new provider has a pooler. Record any provider or monitoring role that the check lists there, as in step 1. Undo the rehearsal's freeze record as in the reopen at the end of step 6, and check that `magazine-new-app` connects again. Both procedures are then known to work on the new provider. Drop and recreate the new database so cutover starts empty.
+
+The old provider stays live during the rehearsal, and its scheduled independent backup keeps protecting it. Leave that job as it is: never pause it, never point it at another source file, and never change its source file. Two items of step 10 act on what the live site uses, so they differ in a rehearsal:
+
+- **Item 3**, when the move keeps the application host: start the rehearsal's instance under a new name, with a configuration of its own. Change none of the live service's settings, add no settings line, and leave its running container as it is.
+- **Item 5**, the scheduled backup: `rehearsal: skip, live job untouched`. Note that line in the move record. The job is not paused, and the rehearsal keeps no freeze record of the old provider for its settings line. The item runs only at cutover, on the job that step 6 paused.
 
 Also rehearse the fallback: restore the latest verified independent backup set with the [local restore drill](../backup-restore.md#repeatable-local-drill), using the encrypted-set source. That proves the set is usable before you depend on it.
+
+Last, check that the live backup job is still as step 1 recorded it. The scheduler shows it enabled, not paused, with the schedule and the source file of step 1 (scheduler not chosen). That file still names the old database and the old bucket. This prints the database's host and name, then the bucket's endpoint and name, from the file, and none of its credentials:
+
+```sh
+node --input-type=module -e 'import { readFileSync } from "node:fs"; try { const source = JSON.parse(readFileSync(process.argv[1], "utf8")); const database = new URL(source.databaseUrl); const endpoint = new URL(source.objects.endpoint); if (["postgres:", "postgresql:"].includes(database.protocol) && database.hostname && /^\/[^/]+$/.test(database.pathname) && source.objects.bucket) console.log(database.host + database.pathname, endpoint.origin, source.objects.bucket); else throw new Error() } catch { console.error("no database and bucket to read in this file"); process.exitCode = 1 }' /absolute/private/backup-source.json
+```
+
+**Pass:** the job is enabled, not paused, with the schedule and the source file of step 1, and the command prints the old database's host and name, then the old bucket's endpoint and name. Otherwise, set the job back as step 1 recorded it, and check again.
 
 ## 5. Lower the DNS TTL
 

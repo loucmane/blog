@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -16,6 +16,7 @@ const repositoryRoot = path.join(webRoot, '../..')
 const migrationDirectory = path.join(webRoot, 'migrations')
 const runbookDirectory = path.join(repositoryRoot, 'docs/deployment/runbooks')
 const runbookPath = path.join(runbookDirectory, 'migration-rollback.md')
+const providerExitPath = path.join(runbookDirectory, 'provider-exit.md')
 const inventoryScript = path.join(runbookDirectory, 'restore-inventory.sh')
 const decisions = ['Roll back', 'Forward-repair', 'Restore'] as const
 
@@ -528,6 +529,148 @@ async function runbookBlocks(): Promise<CodeBlock[]> {
   return documents.flat()
 }
 
+interface Heading {
+  /** The heading's 0-based line. */
+  readonly index: number
+  readonly level: number
+  /** The heading's text, without its `#` marks. */
+  readonly title: string
+}
+
+/** The headings of a Markdown document. A line inside a fenced code block is never a heading. */
+function markdownHeadings(markdown: string): Heading[] {
+  const code = new Set(
+    codeBlocks('', markdown).flatMap(({ line, lines }) =>
+      Array.from({ length: lines.length + 2 }, (_, offset) => line - 1 + offset),
+    ),
+  )
+  return markdown.split('\n').flatMap((text, index) => {
+    const match = /^(#{1,6}) +(.+?)\s*$/.exec(text)
+    return match && !code.has(index)
+      ? [{ index, level: match[1]?.length ?? 0, title: match[2] ?? '' }]
+      : []
+  })
+}
+
+/**
+ * A Markdown section: its heading, whose text is `title`, and every line up to the next heading of
+ * the same level or a higher one. Undefined when the document has no such heading.
+ */
+function markdownSection(markdown: string, title: string): string | undefined {
+  const headings = markdownHeadings(markdown)
+  const start = headings.find((heading) => heading.title === title)
+  if (start === undefined) return undefined
+  const end = headings.find(({ index, level }) => index > start.index && level <= start.level)
+  return markdown.split('\n').slice(start.index, end?.index).join('\n')
+}
+
+/** The anchor that GitHub gives a heading with this text. */
+function headingAnchor(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+    .replace(/\s/g, '-')
+}
+
+/** The line that the provider-exit rehearsal gives each item of step 10 that it must not run. */
+const rehearsalSkip = 'rehearsal: skip, live job untouched'
+
+/**
+ * Each way the provider-exit rehearsal could act on the live backup job; empty when none. Step 4
+ * runs step 10 while the old provider stays live. An item of step 10 whose lead names the backup
+ * acts on the scheduled backup job, so step 4 must name that item and skip it.
+ */
+function rehearsalProblems(exit: string): string[] {
+  const rehearsal = markdownSection(exit, '4. Rehearse the move')
+  const check = markdownSection(exit, '10. Start and check the new provider, closed to the public')
+  if (rehearsal === undefined || check === undefined) {
+    return ['The provider exit must keep its steps 4 and 10']
+  }
+  const items = [...check.matchAll(/^(\d+)\. \*\*([^*]+)\*\*/gm)]
+    .filter(([, , lead = '']) => /\bbackup\b/i.test(lead))
+    .map(([, item = '']) => item)
+  if (items.length === 0) return ['Step 10 of the provider exit must keep its backup item']
+  const lines = rehearsal.split('\n')
+  return items
+    .filter(
+      (item) =>
+        !lines.some((line) => line.includes(`**Item ${item}**`) && line.includes(rehearsalSkip)),
+    )
+    .map(
+      (item) =>
+        `Step 4 must skip step 10 item ${item}, which acts on the backup job: "${rehearsalSkip}"`,
+    )
+}
+
+/** The command of provider-exit step 4 that reads the live backup job's source file. */
+function liveSourceCommand(exit: string): { script: string; file: string } | undefined {
+  const rehearsal = markdownSection(exit, '4. Rehearse the move') ?? ''
+  const match = /^node --input-type=module -e '([^']+)' (\S+)$/m.exec(rehearsal)
+  return match ? { script: match[1] ?? '', file: match[2] ?? '' } : undefined
+}
+
+/**
+ * Runs Node with `args` and standard input closed, and collects what it prints. NODE_OPTIONS is
+ * cleared, so that only the command's own output counts.
+ */
+async function runNode(
+  args: readonly string[],
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, args, {
+    env: { ...process.env, NODE_OPTIONS: '' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    stdout += chunk
+  })
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr += chunk
+  })
+  const status = await new Promise<number | null>((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', (code) => {
+      resolve(code)
+    })
+  })
+  return { status, stdout, stderr }
+}
+
+/** The provider exit's step whose item 3 takes the first backup from the new targets. */
+const firstBackupAnchor = headingAnchor('13. Accept and decommission')
+
+/**
+ * Each way the whole-database restore could resume the scheduled backup against a damaged target;
+ * empty when none. The restore takes the provider exit's discipline by link: step 10 item 5 points
+ * the paused job at both targets, and step 13 item 3 takes and verifies the first backup from them.
+ * Each link from the restore into the provider exit must name a heading there, and the restore must
+ * not copy the backup commands, which would fork them.
+ */
+function restoreBackupProblems(rollback: string, exit: string): string[] {
+  const restore = markdownSection(rollback, 'Restore lost rows')
+  if (restore === undefined) return ['The rollback runbook must keep its "Restore lost rows"']
+  const anchors = new Set(markdownHeadings(exit).map(({ title }) => headingAnchor(title)))
+  const linked = new Set(
+    [...restore.matchAll(/\]\(provider-exit\.md#([^)\s]+)\)/g)].map(([, anchor = '']) => anchor),
+  )
+  const problems = [...linked]
+    .filter((anchor) => !anchors.has(anchor))
+    .map((anchor) => `The restore links provider-exit.md#${anchor}, which names no heading there`)
+  if (!linked.has(firstBackupAnchor)) {
+    problems.push(
+      `The restore must link provider-exit.md#${firstBackupAnchor} for the first backup of the recovered pair`,
+    )
+  }
+  const copied = codeBlocks('migration-rollback.md', restore).some(({ lines }) =>
+    lines.some((line) => /\bbackup:(?:create|verify)\b/.test(line)),
+  )
+  if (copied) {
+    problems.push("The restore must link the provider exit's backup commands, not copy them")
+  }
+  return problems
+}
+
 /** The subscriber tables, whose rows restore-inventory.sh also compares by content. */
 const privacyTables = new Set([
   'subscribers',
@@ -981,6 +1124,129 @@ describe('runbook shell blocks', () => {
       `synthetic.md:21 runs docker compose exec through fixture, ${takes}`,
       `synthetic.md:27 runs docker compose exec through sql, ${takes}`,
       `synthetic.md:35 runs read, ${takes}`,
+    ])
+  })
+})
+
+describe('the scheduled backup in the provider exit and the restore', () => {
+  it('skips, in the provider-exit rehearsal, each item of step 10 that acts on the backup job', async () => {
+    expect(rehearsalProblems(await readFile(providerExitPath, 'utf8'))).toEqual([])
+  })
+
+  it('reports a rehearsal that would run a backup item of step 10', async () => {
+    const exit = await readFile(providerExitPath, 'utf8')
+    const unskipped = (item: string) =>
+      `Step 4 must skip step 10 item ${item}, which acts on the backup job: "${rehearsalSkip}"`
+    expect(exit.split(rehearsalSkip)).toHaveLength(2)
+    expect(rehearsalProblems(exit.replace(rehearsalSkip, 'as written'))).toEqual([unskipped('5')])
+    // A new backup item in step 10 needs a skip line of its own, and so does a renumbered one.
+    const added = exit.replace(
+      '\n## 11. ',
+      '\n6. **Check the paused backup.** It is still paused.\n\n## 11. ',
+    )
+    expect(rehearsalProblems(added)).toEqual([unskipped('6')])
+    const renumbered = exit.replace('5. **Point the paused backup', '6. **Point the paused backup')
+    expect(rehearsalProblems(renumbered)).toEqual([unskipped('6')])
+    expect(rehearsalProblems('# Nothing')).toEqual([
+      'The provider exit must keep its steps 4 and 10',
+    ])
+  })
+
+  it('checks the live backup job at the end of the rehearsal without printing a credential', async () => {
+    const command = liveSourceCommand(await readFile(providerExitPath, 'utf8'))
+    expect(command?.file).toBe('/absolute/private/backup-source.json')
+    const script = command?.script ?? ''
+    const root = await mkdtemp(path.join(tmpdir(), 'live-backup-source-'))
+    try {
+      // The credentials exist only in this run.
+      const password = randomBytes(16).toString('base64url')
+      const secretAccessKey = randomBytes(16).toString('base64url')
+      const objects = {
+        endpoint: 'https://objects.old.example.test',
+        bucket: 'magazine-originals',
+        region: 'auto',
+        accessKeyId: 'fixture',
+        secretAccessKey,
+      }
+      const source = path.join(root, 'backup-source.json')
+      await writeFile(
+        source,
+        JSON.stringify({
+          databaseUrl: `postgresql://backup:${password}@db.old.example.test:5432/magazine?sslmode=verify-full`,
+          objects,
+        }),
+      )
+      expect(await runNode(['--input-type=module', '-e', script, source])).toEqual({
+        status: 0,
+        stdout:
+          'db.old.example.test:5432/magazine https://objects.old.example.test magazine-originals\n',
+        stderr: '',
+      })
+      // A missing file, a file that is not JSON, and a URL that backup:create refuses each print a
+      // fixed line and nothing of what the file holds. With one slash, the URL has no host, and its
+      // path would hold the password.
+      const refused = {
+        status: 1,
+        stdout: '',
+        stderr: 'no database and bucket to read in this file\n',
+      }
+      const truncated = path.join(root, 'truncated.json')
+      await writeFile(truncated, `{"databaseUrl": "postgresql://backup:${password}@db.old`)
+      const hostless = path.join(root, 'hostless.json')
+      await writeFile(
+        hostless,
+        JSON.stringify({
+          databaseUrl: `postgresql:/backup:${password}@db.old.example.test/magazine`,
+          objects,
+        }),
+      )
+      for (const file of [path.join(root, 'none'), truncated, hostless]) {
+        expect(await runNode(['--input-type=module', '-e', script, file])).toEqual(refused)
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('points the restored backup at both targets through the provider exit, without copying its commands', async () => {
+    const [rollback, exit] = await Promise.all([
+      readFile(runbookPath, 'utf8'),
+      readFile(providerExitPath, 'utf8'),
+    ])
+    expect(restoreBackupProblems(rollback, exit)).toEqual([])
+  })
+
+  it('reports a restore without the first backup of the recovered pair, a broken link or a copied command', async () => {
+    const [rollback, exit] = await Promise.all([
+      readFile(runbookPath, 'utf8'),
+      readFile(providerExitPath, 'utf8'),
+    ])
+    const link = `](provider-exit.md#${firstBackupAnchor})`
+    const unlinked = `The restore must link provider-exit.md#${firstBackupAnchor} for the first backup of the recovered pair`
+    expect(rollback.split(link)).toHaveLength(2)
+    expect(restoreBackupProblems(rollback.replace(link, ']()'), exit)).toEqual([unlinked])
+    expect(
+      restoreBackupProblems(rollback.replace(link, '](provider-exit.md#13-accept)'), exit),
+    ).toEqual([
+      'The restore links provider-exit.md#13-accept, which names no heading there',
+      unlinked,
+    ])
+    const renamed = exit.replace('## 13. Accept and decommission', '## 13. Accept the move')
+    expect(restoreBackupProblems(rollback, renamed)).toEqual([
+      `The restore links provider-exit.md#${firstBackupAnchor}, which names no heading there`,
+    ])
+    const copied = [
+      rollback,
+      '```sh',
+      'corepack pnpm --filter web backup:create --directory /absolute/private/backup-staging < /absolute/private/backup-source-new.json',
+      '```',
+      '',
+    ].join('\n')
+    expect(restoreBackupProblems(copied, exit)).toEqual([
+      "The restore must link the provider exit's backup commands, not copy them",
+    ])
+    expect(restoreBackupProblems('# Nothing', exit)).toEqual([
+      'The rollback runbook must keep its "Restore lost rows"',
     ])
   })
 })
