@@ -1,6 +1,6 @@
 # Rehearse a rollback locally
 
-**Status:** Procedure and script; the recorded run passed on 2026-11-26 at revision `e4065fd`, with 30 tables fingerprinted. Each run now has a Compose project of its own, and that script change awaits a new recorded run (evidence in docs/worklog/blog-0046.6.md)
+**Status:** Procedure and script; the recorded run passed on 2026-11-28 at revision `971e8a9`, in its own Compose project, with 30 tables fingerprinted (evidence in docs/worklog/blog-0046.6.md)
 
 **Updated:** 2026-11-28
 
