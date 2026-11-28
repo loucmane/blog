@@ -1,4 +1,5 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { constants, existsSync, realpathSync } from 'node:fs'
+import { access } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -64,6 +65,12 @@ export async function runBackupCommand({
         // It connects to nothing and records no run.
         const { requireBackupDirectory } = await import('../src/server/operations/backup-set.ts')
         await requireBackupDirectory(target)
+        // A backup creates its set inside the directory, so this user must be able to write there.
+        try {
+          await access(target, constants.W_OK | constants.X_OK)
+        } catch {
+          throw new BackupError('invalid_configuration')
+        }
         const targets = backupTargets(await input(), environment.DATABASE_URL)
         output(JSON.stringify({ status: 'checked', ...targets }))
         return 0

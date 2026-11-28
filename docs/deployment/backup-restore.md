@@ -137,8 +137,11 @@ its rules, and those of the run recorder, to the key file, the directory, the so
 `DATABASE_URL`. It connects to nothing and records nothing. It prints
 `{"status":"checked","source":…,"objects":{"endpoint":…,"bucket":…},"recordsIn":…}`: the
 source database's host, port and name, the bucket's endpoint origin and name, and the recording
-database's host, port and name, never a credential. Any refusal prints only
-`Backup check failed (<code>).` and exits 1. Run it with a scheduled job's own definition to
+database's host, port and name, never a credential. It also checks that its user can create a
+set in the directory. Because it prints them, it refuses database names that are not plain
+identifiers (at most 63 letters, digits, `_` and `-`) and bucket names that are not S3 bucket
+names, so a secret pasted into one of those fields is refused, not printed. Any refusal prints
+only `Backup check failed (<code>).` and exits 1. Run it with a scheduled job's own definition to
 see what the job would back up and where it would record its run; the
 [provider exit](runbooks/provider-exit.md) does so before it resumes a paused job.
 

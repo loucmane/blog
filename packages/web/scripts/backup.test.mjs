@@ -325,6 +325,21 @@ describe('backup operator command', () => {
         { ...source, databaseUrl: `postgresql:/backup:${password}@db.new.example.test/magazine` },
         recording,
       ],
+      // A secret pasted into the bucket field, as an AWS-style secret access key looks, and names
+      // that are not identifiers, are refused rather than printed.
+      [
+        { ...source, objects: { ...objects, bucket: `wJalrXUtnFEMI/K7MDENG/${secretAccessKey}` } },
+        recording,
+      ],
+      [{ ...source, objects: { ...objects, bucket: `Magazine-${secretAccessKey}` } }, recording],
+      [
+        {
+          ...source,
+          databaseUrl: `postgresql://backup:${password}@db.new.example.test:5432/${encodeURIComponent(`x ${secretAccessKey}`)}`,
+        },
+        recording,
+      ],
+      [source, `postgresql://app:${recordingPassword}@db.new.example.test/${'a'.repeat(64)}`],
       [undefined, recording],
       // No recording database.
       [source, ''],
@@ -338,13 +353,18 @@ describe('backup operator command', () => {
       expect(await check(configuration, databaseUrl)).toBe(1)
     }
     expect(error.mock.calls).toEqual([
-      ...Array.from({ length: 9 }, () => ['Backup check failed (invalid_configuration).']),
+      ...Array.from({ length: 13 }, () => ['Backup check failed (invalid_configuration).']),
       ['Backup check failed (tls_required).'],
     ])
-    // A missing staging directory or key file fails as backup:create would.
+    // A missing staging directory or key file fails as backup:create would, and so does a
+    // directory that this user cannot create a set in.
     expect(
       await check(source, recording, ['check', '--directory', path.join(directory, 'none')]),
     ).toBe(1)
+    const readOnly = path.join(directory, 'read-only')
+    await mkdir(readOnly, { mode: 0o500 })
+    expect(await check(source, recording, ['check', '--directory', readOnly])).toBe(1)
+    expect(error.mock.calls.at(-1)).toEqual(['Backup check failed (invalid_configuration).'])
     expect(
       await call(['check', '--directory', directory], {
         input: async () => source,

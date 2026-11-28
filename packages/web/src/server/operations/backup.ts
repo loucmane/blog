@@ -119,8 +119,13 @@ export function backupSource(configuration: unknown): {
  * What a backup run with this source and this recording `DATABASE_URL` would act on, checked by
  * the same rules as the backup and the run recorder, without connecting to anything. It returns
  * identifiers only: each database's host, port and name, and the bucket's endpoint origin and
- * name, never a credential. A missing or malformed value is `invalid_configuration`, and a
- * database URL that turns TLS off for a remote host is `tls_required`.
+ * name, never a credential. Because they are printed, the database names and the bucket name must
+ * also have the shape of an identifier: a database name of at most 63 letters, digits, `_` and
+ * `-`, and an S3 bucket name (3 to 63 lowercase letters, digits, `.` and `-`, starting and ending
+ * with a letter or digit). A value pasted into the wrong field, such as a secret in the bucket
+ * name, is then refused instead of printed. A missing or malformed value is
+ * `invalid_configuration`, and a database URL that turns TLS off for a remote host is
+ * `tls_required`.
  */
 export function backupTargets(
   configuration: unknown,
@@ -136,6 +141,13 @@ export function backupTargets(
     throw error instanceof BackupError ? error : new BackupError('invalid_configuration')
   }
   const database = new URL(source.databaseUrl)
+  const databaseName = /^\/[A-Za-z0-9_][A-Za-z0-9_-]{0,62}$/
+  if (
+    !databaseName.test(database.pathname) ||
+    !databaseName.test(recording.pathname) ||
+    !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(source.objects.bucket)
+  )
+    throw new BackupError('invalid_configuration')
   return {
     source: database.host + database.pathname,
     objects: { endpoint: new URL(source.objects.endpoint).origin, bucket: source.objects.bucket },
