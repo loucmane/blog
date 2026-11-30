@@ -88,6 +88,93 @@ export function backupDatabaseUrl(value: string): string {
   return url.href
 }
 
+/**
+ * The backup source as `createBackup` uses it: the configuration checked against the source
+ * schema, an object endpoint over HTTPS (HTTP only on loopback) with nothing but an origin, and
+ * the database URL with its TLS made explicit. Anything else is `invalid_configuration` or
+ * `tls_required`.
+ */
+export function backupSource(configuration: unknown): {
+  databaseUrl: string
+  objects: z.infer<typeof sourceConfig>['objects']
+} {
+  const parsed = sourceConfig.safeParse(configuration)
+  if (!parsed.success) throw new BackupError('invalid_configuration')
+  const { objects } = parsed.data
+  const endpoint = new URL(objects.endpoint)
+  if (
+    (endpoint.protocol !== 'https:' &&
+      !(endpoint.protocol === 'http:' && loopback(endpoint.hostname))) ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash ||
+    endpoint.pathname !== '/'
+  )
+    throw new BackupError('invalid_configuration')
+  return { databaseUrl: backupDatabaseUrl(parsed.data.databaseUrl), objects }
+}
+
+/** The targets an operator expects a backup run to act on, from the move or incident record. */
+export interface ExpectedBackupTargets {
+  /** The source database as `<host>:<port>/<database>`; no port means 5432. */
+  source: string
+  /** The object store's endpoint origin, such as `https://objects.example.com`. */
+  endpoint: string
+  bucket: string
+  /** The database that `DATABASE_URL` records runs in, as `<host>:<port>/<database>`. */
+  recordsIn: string
+}
+
+export const backupTargetFields = ['source', 'endpoint', 'bucket', 'recordsIn'] as const
+export type BackupTargetField = (typeof backupTargetFields)[number]
+
+/** A database's host, port and name, compared without case in the host and with 5432 as default. */
+function databaseTarget(url: URL): string {
+  return `${url.hostname.toLowerCase()} ${url.port || '5432'} ${url.pathname}`
+}
+
+/**
+ * Which of the expected targets a backup run with this source and this recording `DATABASE_URL`
+ * would miss, checked by the same rules as the backup and the run recorder, without connecting to
+ * anything. It returns only the names of the fields that differ, never a configured value, so
+ * nothing that the source or the environment holds can reach a log, even a credential pasted into
+ * the wrong field. A missing or malformed source, URL or expectation is `invalid_configuration`,
+ * and a database URL that turns TLS off for a remote host is `tls_required`.
+ */
+export function backupTargetMismatches(
+  configuration: unknown,
+  recordingUrl: string | undefined,
+  expected: ExpectedBackupTargets,
+): BackupTargetField[] {
+  try {
+    const source = backupSource(configuration)
+    if (!recordingUrl) throw new BackupError('invalid_configuration')
+    const recording = new URL(backupDatabaseUrl(recordingUrl))
+    const expectedDatabase = (value: string) => {
+      const url = new URL(`postgresql://${value}`)
+      if (!url.hostname || url.username || url.password || url.search || url.hash)
+        throw new BackupError('invalid_configuration')
+      return databaseTarget(url)
+    }
+    const actual: Record<BackupTargetField, string> = {
+      source: databaseTarget(new URL(source.databaseUrl)),
+      endpoint: new URL(source.objects.endpoint).origin,
+      bucket: source.objects.bucket,
+      recordsIn: databaseTarget(recording),
+    }
+    const wanted: Record<BackupTargetField, string> = {
+      source: expectedDatabase(expected.source),
+      endpoint: new URL(expected.endpoint).origin,
+      bucket: expected.bucket,
+      recordsIn: expectedDatabase(expected.recordsIn),
+    }
+    return backupTargetFields.filter((field) => actual[field] !== wanted[field])
+  } catch (error) {
+    throw error instanceof BackupError ? error : new BackupError('invalid_configuration')
+  }
+}
+
 export async function createBackup(
   root: string,
   key: Buffer,
@@ -95,21 +182,7 @@ export async function createBackup(
   options: { tools?: PostgresToolRunner; now?: () => Date } = {},
 ): Promise<BackupManifest> {
   try {
-    const parsed = sourceConfig.safeParse(configuration)
-    if (!parsed.success) throw new BackupError('invalid_configuration')
-    const { objects } = parsed.data
-    const endpoint = new URL(objects.endpoint)
-    if (
-      (endpoint.protocol !== 'https:' &&
-        !(endpoint.protocol === 'http:' && loopback(endpoint.hostname))) ||
-      endpoint.username ||
-      endpoint.password ||
-      endpoint.search ||
-      endpoint.hash ||
-      endpoint.pathname !== '/'
-    )
-      throw new BackupError('invalid_configuration')
-    const databaseUrl = backupDatabaseUrl(parsed.data.databaseUrl)
+    const { databaseUrl, objects } = backupSource(configuration)
     if (key.length !== 32) throw new BackupError('invalid_key_file')
     await requireBackupDirectory(root)
     const tools = options.tools ?? runPostgresTool

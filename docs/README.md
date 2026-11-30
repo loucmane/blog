@@ -17,6 +17,7 @@ This index separates current product truth from preserved prototype and workflow
 | Delivery | [Foundation roadmap](./migration/2026-foundation-roadmap.md) | Reversible planning and modernization batches |
 | Deployment | [Target platform](./deployment/target-platform.md) | Managed default and portable fallback |
 | Recovery | [Backup and restore](./deployment/backup-restore.md) | Data ownership and recovery contract |
+| Operations | [Deployment](./deployment/runbooks/deployment.md), [migration rollback](./deployment/runbooks/migration-rollback.md), [provider exit](./deployment/runbooks/provider-exit.md) and [rollback rehearsal](./deployment/runbooks/rollback-rehearsal.md) runbooks | Release, rollback and provider-exit procedures |
 | Decisions | [Architecture decision records](./decisions/) | Concrete provisional and accepted choices |
 
 ## Superseded Material

@@ -43,6 +43,7 @@
     "subscribers:erase": "node scripts/subscribers.mjs erase",
     "restore:drill": "node scripts/restore-drill.mjs",
     "backup:create": "node scripts/backup.mjs create",
+    "backup:check": "node scripts/backup.mjs check",
     "backup:verify": "node scripts/backup.mjs verify",
     "backup:prune": "node scripts/backup.mjs prune"
   },

@@ -1,4 +1,5 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { constants, existsSync, realpathSync } from 'node:fs'
+import { access } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -6,7 +7,27 @@ import { readConfiguration, recordFinishedRun, recordRun } from './restore-drill
 import { registerApplicationModules } from './subscribers.mjs'
 
 const usage =
-  'Usage: backup:create --directory /absolute/root < source.json | backup:verify --directory /absolute/root/backup-ID | backup:prune --directory /absolute/root [--dry-run]. backup:create records its run in the application database that DATABASE_URL names.'
+  'Usage: backup:create --directory /absolute/root < source.json | backup:check --directory /absolute/root --source <host>:<port>/<database> --endpoint <origin> --bucket <name> --records-in <host>:<port>/<database> < source.json | backup:verify --directory /absolute/root/backup-ID | backup:prune --directory /absolute/root [--dry-run]. backup:create records its run in the application database that DATABASE_URL names. backup:check connects to nothing and records nothing: it checks the key file, the directory, the source and DATABASE_URL as backup:create would, compares their targets with the expected ones, and prints only whether they match and the names of the fields that differ.'
+
+/** The flags of backup:check after its directory, in this order, and the target each names. */
+const checkFlags = [
+  ['--source', 'source'],
+  ['--endpoint', 'endpoint'],
+  ['--bucket', 'bucket'],
+  ['--records-in', 'recordsIn'],
+]
+
+/** The expected targets of a backup:check command line, or undefined when it is malformed. */
+function expectedTargets(args) {
+  if (args.length !== 3 + 2 * checkFlags.length) return undefined
+  const expected = {}
+  for (const [index, [flag, field]] of checkFlags.entries()) {
+    const value = args[3 + 2 * index + 1]
+    if (args[3 + 2 * index] !== flag || !value) return undefined
+    expected[field] = value
+  }
+  return expected
+}
 
 async function backupRunOf(startedAt, finishedAt, failureReason) {
   const { backupRun } = await import('../src/server/operations/operation-runs.ts')
@@ -30,19 +51,25 @@ export async function runBackupCommand({
   error = console.error,
 } = {}) {
   const [operation, flag, directory, dryRun] = args
+  const expected = operation === 'check' ? expectedTargets(args) : undefined
   if (
     (args.length === 1 && operation === '--help') ||
-    (args.length === 2 && ['create', 'verify', 'prune'].includes(operation) && flag === '--help')
+    (args.length === 2 &&
+      ['create', 'check', 'verify', 'prune'].includes(operation) &&
+      flag === '--help')
   ) {
     output(usage)
     return 0
   }
   if (
-    !['create', 'verify', 'prune'].includes(operation) ||
+    !['create', 'check', 'verify', 'prune'].includes(operation) ||
     flag !== '--directory' ||
     !directory ||
     !path.isAbsolute(directory) ||
-    (args.length !== 3 && !(args.length === 4 && operation === 'prune' && dryRun === '--dry-run'))
+    (operation === 'check'
+      ? expected === undefined
+      : args.length !== 3 &&
+        !(args.length === 4 && operation === 'prune' && dryRun === '--dry-run'))
   ) {
     error(usage)
     return 1
@@ -55,7 +82,27 @@ export async function runBackupCommand({
     try {
       const key = await readBackupKey(environment.MAGAZINE_BACKUP_KEY_FILE)
       const target = path.resolve(directory)
-      const { pruneBackups, verifyBackup } = await import('../src/server/operations/backup.ts')
+      const { backupTargetMismatches, pruneBackups, verifyBackup } =
+        await import('../src/server/operations/backup.ts')
+      if (operation === 'check') {
+        // Whether the scheduled job would act on the expected targets, by the rules of the backup
+        // and the run recorder. It connects to nothing, records no run and prints no value.
+        const { requireBackupDirectory } = await import('../src/server/operations/backup-set.ts')
+        await requireBackupDirectory(target)
+        // A backup creates its set inside the directory, so this user must be able to write there.
+        try {
+          await access(target, constants.W_OK | constants.X_OK)
+        } catch {
+          throw new BackupError('invalid_configuration')
+        }
+        const mismatches = backupTargetMismatches(await input(), environment.DATABASE_URL, expected)
+        if (mismatches.length > 0) {
+          error(`Backup check found a different ${mismatches.join(', ')}.`)
+          return 1
+        }
+        output(JSON.stringify({ status: 'matched' }))
+        return 0
+      }
       if (operation === 'prune') {
         const plan = await pruneBackups(target, key, dryRun === '--dry-run')
         output(JSON.stringify(plan))

@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# The inventory of "Restore lost rows" in docs/deployment/runbooks/migration-rollback.md: what the
+# frozen source has that the restored copy lacks, compared row by row by primary key. The rows of
+# the subscriber tables are privacy records, so it also compares their contents, by a fingerprint
+# of each row under its key. It never compares timestamps. The application stamps a change before
+# the change commits, so a change stamped before a backup's snapshot can still commit after it.
+#
+# Run it as the migration role, with PGSERVICEFILE and PGPASSFILE exported as in provider-exit.md,
+# "Connect to both databases". The service magazine-old names the frozen source (the damaged
+# database), and magazine-new the restored copy. From the repository root:
+#
+#   bash docs/deployment/runbooks/restore-inventory.sh /absolute/private/exit/inventory
+#
+# It reads each database in one read-only transaction and changes nothing. On each side it lists
+# the tables first and reads only those, so a table that is missing on one side is reported as
+# missing, and the inventory goes on with the others. Each run writes its files into a new private
+# directory of its own inside the given one, which it creates when needed. The run's directory is
+# named after its start time and process ID, and mkdir fails when it exists, so two runs never
+# share a file, and a run's verdict comes from its own files only. The run prints its directory,
+# then its report.txt. The report's last line is the verdict: "STOP: ...; escalate: see
+# blog-0046.9", or "Inventory complete. ...". Without one of those lines the inventory did not
+# complete, and no file it left is a result.
+set -euo pipefail
+umask 077
+
+# The subscriber tables of migration 0008. Their rows are privacy records, compared both ways and
+# by content. The SQL below names the same four tables.
+subscriber_tables='subscribers|subscriber_consents|subscription_events|subscription_tokens'
+
+parent=${1:?usage: bash restore-inventory.sh /absolute/private/directory}
+mkdir -p "$parent"
+directory="$parent/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+mkdir "$directory"
+cd "$directory"
+echo "Run directory: $directory"
+
+# Prints the inventory of the database that libpq service $1 names: a "database|..." line that
+# identifies it, "table|<name>" for each table of schema public, "row|<name>|<key>" for each row of
+# each table, keyed by its primary key as a JSON array (by all its columns when it has none),
+# "content|<name>|<key>", a tab and the SHA-256 of the row's JSON for each row of a subscriber
+# table, "erased|<key>" for each subscriber whose address was erased, and "end" last. psql's \gexec
+# runs each column of each generated row, and skips a null one.
+inventory() {
+  psql --dbname="service=$1" --no-psqlrc --variable=ON_ERROR_STOP=1 --quiet --tuples-only \
+    --no-align --file=- <<'SQL'
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, YMD';
+SELECT 'database|' || d.datname || '|' || d.oid || '|' || pg_postmaster_start_time()
+  FROM pg_database AS d
+ WHERE d.datname = current_database();
+SELECT format('SELECT %L UNION ALL SELECT %L || %s FROM public.%I AS t',
+         'table|' || c.relname, 'row|' || c.relname || '|', k.row_key, c.relname),
+       CASE WHEN c.relname IN ('subscribers', 'subscriber_consents', 'subscription_events',
+                               'subscription_tokens')
+         THEN format('SELECT %L || %s || chr(9) || %s FROM public.%I AS t',
+                     'content|' || c.relname || '|', k.row_key,
+                     'encode(sha256(convert_to(to_jsonb(t)::text, ''UTF8'')), ''hex'')', c.relname)
+       END
+  FROM pg_class AS c
+ CROSS JOIN LATERAL (
+       SELECT coalesce(
+                (SELECT 'json_build_array('
+                        || string_agg(format('t.%I', a.attname), ', ' ORDER BY a.attnum)
+                        || ')::text'
+                   FROM pg_index AS i
+                   JOIN pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+                  WHERE i.indrelid = c.oid AND i.indisprimary),
+                'to_json(t)::text') AS row_key) AS k
+ WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+ ORDER BY c.relname
+\gexec
+SELECT 'SELECT ''erased|'' || json_build_array(id)::text FROM public.subscribers WHERE email_canonical IS NULL'
+ WHERE to_regclass('public.subscribers') IS NOT NULL
+\gexec
+SELECT 'end';
+COMMIT;
+SQL
+}
+
+# The lines of kind $2 in inventory $1, without their kind, in byte order.
+lines() { sed -n "s/^$2|//p" "$1" | LC_ALL=C sort; }
+
+# The lines of kind $2 in inventory $1 whose table both sides have, in byte order: "<table> <key>"
+# for kind row, and "<table> <key>", a tab and the fingerprint for kind content.
+rows() {
+  awk -F'|' -v kind="$2" 'FILENAME == ARGV[1] { both[$0] = 1; next }
+    $1 == kind && ($2 in both) { print $2 " " substr($0, length(kind) + length($2) + 3) }' \
+    both.tables "$1" | LC_ALL=C sort
+}
+
+inventory magazine-old > source.inventory
+inventory magazine-new > restored.inventory
+for side in source restored; do
+  if [ "$(tail -n 1 "$side.inventory")" != end ]; then
+    echo "restore-inventory: the $side inventory did not complete" >&2
+    exit 1
+  fi
+done
+if [ "$(lines source.inventory database)" = "$(lines restored.inventory database)" ]; then
+  echo 'restore-inventory: magazine-old and magazine-new name the same database' >&2
+  exit 1
+fi
+
+lines source.inventory table > source.tables
+lines restored.inventory table > restored.tables
+if [ ! -s restored.tables ]; then
+  echo 'restore-inventory: the restored copy has no tables' >&2
+  exit 1
+fi
+LC_ALL=C comm -12 source.tables restored.tables > both.tables
+LC_ALL=C comm -23 source.tables restored.tables > missing-in-restored.tables
+LC_ALL=C comm -13 source.tables restored.tables > missing-in-source.tables
+
+rows source.inventory row > source.rows
+rows restored.inventory row > restored.rows
+LC_ALL=C comm -23 source.rows restored.rows > only-in-source.rows
+LC_ALL=C comm -13 source.rows restored.rows > only-in-restored.rows
+sed -n -E "/^($subscriber_tables) /p" only-in-source.rows > subscribers-only-in-source.rows
+sed -n -E "/^($subscriber_tables) /p" only-in-restored.rows > subscribers-only-in-restored.rows
+
+# A privacy record that both sides hold under the same key, with other contents: for example a
+# consent whose withdrawal date or consent version changed after the snapshot.
+rows source.inventory content > source.content
+rows restored.inventory content > restored.content
+awk -F'\t' 'FILENAME == ARGV[1] { source[$1] = $2; next }
+  ($1 in source) && source[$1] != $2 { print $1 }' source.content restored.content |
+  LC_ALL=C sort > changed.rows
+
+# Erasure keeps a subscriber's row and removes its address, so its key alone cannot show it.
+if grep -qx subscribers both.tables; then
+  lines source.inventory erased > source.erased
+  lines restored.inventory erased > restored.erased
+else
+  : > source.erased
+  : > restored.erased
+fi
+LC_ALL=C comm -23 source.erased restored.erased > erased-only-in-source
+LC_ALL=C comm -13 source.erased restored.erased > erased-only-in-restored
+
+reasons=''
+add_reason() { reasons="${reasons:+$reasons; }$1"; }
+if [ -s missing-in-restored.tables ] || [ -s missing-in-source.tables ]; then
+  add_reason 'a table is missing on one side'
+fi
+if [ -s subscribers-only-in-source.rows ]; then
+  add_reason 'the frozen source has subscriber rows that the restored copy lacks'
+fi
+if [ -s subscribers-only-in-restored.rows ] || [ -s changed.rows ] ||
+  [ -s erased-only-in-source ] || [ -s erased-only-in-restored ]; then
+  add_reason 'a privacy or erasure record differs between the two sides'
+fi
+
+{
+  sed 's/^/missing in the restored copy: /' missing-in-restored.tables
+  sed 's/^/missing in the frozen source: /' missing-in-source.tables
+  sed 's/^/only in the frozen source: /' only-in-source.rows
+  sed 's/^/only in the restored copy: /' subscribers-only-in-restored.rows
+  sed 's/^/differs between the two sides: /' changed.rows
+  sed 's/^/erased only in the frozen source: subscribers /' erased-only-in-source
+  sed 's/^/erased only in the restored copy: subscribers /' erased-only-in-restored
+  if [ -n "$reasons" ]; then
+    echo "STOP: $reasons; escalate: see blog-0046.9"
+  else
+    echo "Inventory complete. Rows to account for: $(($(wc -l < only-in-source.rows)))"
+  fi
+} > report.partial
+mv report.partial report.txt
+cat report.txt

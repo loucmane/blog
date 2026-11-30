@@ -130,8 +130,22 @@ above, so a Neon `DATABASE_URL` works as Neon gives it. The run is written throu
 node-postgres alone, as described there. Its role needs `INSERT` on `operation_runs`; the
 application's own role already has it.
 For a dedicated recording role, run `GRANT INSERT ON operation_runs TO <recording-role>`.
-`backup:verify` and `backup:prune` record nothing. `backup:create` exits with one of three
-codes:
+`backup:verify` and `backup:prune` record nothing.
+
+`backup:check` takes the same directory, input and environment as `backup:create` and applies
+its rules, and those of the run recorder, to the key file, the directory, the source and
+`DATABASE_URL`. It also checks that its user can create a set in the directory. It connects to
+nothing and records nothing. It then compares the targets with the ones you expect, given as
+`--source <host>:<port>/<database> --endpoint <origin> --bucket <name> --records-in
+<host>:<port>/<database>` after the directory, in that order (no port means 5432). It prints
+only `{"status":"matched"}`, or `Backup check found a different <fields>.` with the names of the
+fields that differ, or `Backup check failed (<code>).`, and exits 1 on anything but a match. It
+never prints a value from the source or the environment, so even a credential pasted into the
+wrong field stays out of the log. Run it with a scheduled job's own definition to confirm what
+the job would back up and where it would record its run; the
+[provider exit](runbooks/provider-exit.md) does so before it resumes a paused job.
+
+`backup:create` exits with one of three codes:
 
 - `0`: the set was created and its run recorded.
 - `1`: the backup failed. Its failure is recorded when the database accepts it; the warning
@@ -442,6 +456,9 @@ A provider exit uses the same restore contract:
 - deploy the same immutable application revision or a documented migration revision;
 - validate owner and reader smoke paths before DNS cutover;
 - retain the prior provider read-only until verification and approved decommissioning.
+
+Follow the [provider-exit runbook](runbooks/provider-exit.md) for the order of steps, the point of
+no return, DNS, cache and scheduled jobs.
 
 ## Evidence Retention
 

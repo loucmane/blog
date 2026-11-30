@@ -2,7 +2,7 @@
 
 **Status:** Provisional; blocked on deployment spike
 
-**Updated:** 2026-07-09
+**Updated:** 2026-11-23
 
 ## Initial Managed Topology
 
@@ -39,6 +39,8 @@ Secrets are environment-specific. Preview must not receive production write cred
 8. Promote traffic only after gates pass.
 9. Record deployment and rollback evidence.
 
+The [deployment runbook](runbooks/deployment.md) gives every step's commands and pass criteria.
+
 ## Portability Requirements
 
 - Application builds and starts in a standard Node environment outside Vercel.
@@ -46,7 +48,7 @@ Secrets are environment-specific. Preview must not receive production write cred
 - PostgreSQL migrations and logical dumps run with standard tools.
 - Media originals copy through S3-compatible clients and retain checksums.
 - Provider configuration is documented and reproducible.
-- DNS, redirects, scheduled jobs, and cache behavior have provider-exit runbooks.
+- DNS, redirects, scheduled jobs, and cache behavior have [provider-exit runbooks](runbooks/provider-exit.md).
 
 ## Rollback
 
@@ -54,6 +56,8 @@ Secrets are environment-specific. Preview must not receive production write cred
 - Backward-incompatible database changes use expand/migrate/contract sequencing; application rollback remains possible during the compatibility window.
 - A failed provider integration is disabled or switched through its adapter without corrupting canonical data.
 - Data rollback uses verified restore or forward repair, never an unexamined destructive reset.
+
+The [migration rollback runbook](runbooks/migration-rollback.md) gives each migration's down file, what it loses or refuses, the rollback or forward-repair decision and its compatibility window. The [rollback rehearsal](runbooks/rollback-rehearsal.md) exercises a rollback, a refusal and a previous-image redeploy on disposable fixtures.
 
 ## Cost Governance
 
@@ -68,4 +72,4 @@ Before production, document monthly low/normal/high estimates for Vercel, Neon, 
 - worker/scheduler timing and failure evidence;
 - environment isolation review;
 - cost envelope;
-- rollback rehearsal.
+- rollback rehearsal ([local procedure](runbooks/rollback-rehearsal.md); the hosted rehearsal remains).

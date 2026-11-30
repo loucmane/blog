@@ -72,7 +72,7 @@ corepack pnpm --filter web start --hostname 127.0.0.1 --port 3000
 
 ## Roll back an image
 
-Confirm the previous release is compatible with the current schema. Start the last known-good image by its retained immutable tag or digest with the same runtime configuration and read-only settings. Verify its health and revision and rerun the reader, owner and scheduler checks before shifting traffic. A database recovery uses the verified restore or forward-repair procedure in the [backup and restore runbook](backup-restore.md).
+Confirm the previous release is compatible with the current schema. Start the last known-good image by its retained immutable tag or digest with the same runtime configuration and read-only settings. Verify its health and revision and rerun the reader, owner and scheduler checks before shifting traffic. A database recovery uses the verified restore or forward-repair procedure in the [backup and restore runbook](backup-restore.md); the [migration rollback runbook](runbooks/migration-rollback.md) gives each migration's decision.
 
 ## Remaining managed-host checks
 
