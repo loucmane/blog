@@ -2,7 +2,7 @@
 
 **Status:** Procedure; no provider exit has been performed, and the target providers are not chosen
 
-**Updated:** 2026-11-28
+**Updated:** 2026-12-01
 
 This is for the maintainer who moves the magazine off its hosting providers. Examples are the managed Vercel, Neon and R2 candidates moving to the [portable container](../container.md), or one database or bucket provider moving to another. It applies the [restore contract](../backup-restore.md#provider-exit): standard PostgreSQL data, S3-compatible originals with checksums, configuration recreated for the new provider, and the same immutable revision. The owner and reader smoke paths pass before DNS changes. The old provider stays in maintenance, with the application locked out of the old database, until verification and approved decommissioning.
 
@@ -146,9 +146,37 @@ The old provider stays live during the rehearsal, and its scheduled independent 
 - **Item 3**, when the move keeps the application host: start the rehearsal's instance under a new name, with a configuration of its own. Change none of the live service's settings, add no settings line, and leave its running container as it is.
 - **Item 5**, the scheduled backup: `rehearsal: skip, live job untouched`. Note that line in the move record. The job is not paused, and the rehearsal keeps no freeze record of the old provider for its settings line. The item runs only at cutover, on the job that step 6 paused.
 
+The old database also keeps taking writes during the rehearsal, so a count of it taken after the dump can differ from a valid copy. In the rehearsal, take the old side of each comparison from the snapshot that the dump copies: the row counts of step 8, and the content kinds and the audit line of step 10 item 3. First set `counts` as in step 8, and `kinds` and `audit` as in step 10 item 3, in the shell you run the move from: paste only their assignments, not the `psql` commands after them. Then open a session on the old database, and keep it open until the dump has finished:
+
+```sh
+psql --dbname=service=magazine-old --no-psqlrc --variable=ON_ERROR_STOP=1 --tuples-only --no-align \
+  --variable=counts="${counts:?set counts as in step 8}" \
+  --variable=kinds="${kinds:?set kinds as in step 10}" \
+  --variable=audit="${audit:?set audit as in step 10}"
+```
+
+In that session, start a read-only transaction that keeps one snapshot for all its statements, export the snapshot, and print the three lines from it:
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+SELECT pg_export_snapshot();
+:counts;
+:kinds;
+:audit;
+```
+
+`psql` prints `BEGIN`, then the snapshot's name, such as `00000003-0000001B-1`, then the `counts`, `kinds` and `audit` lines. Record those three lines in the move record. While the transaction is still open, dump from its snapshot in a second shell, with the same `PGSERVICEFILE` and `PGPASSFILE`, in place of the `pg_dump` of step 7:
+
+```sh
+pg_dump --dbname=service=magazine-old --snapshot='<snapshot-name>' \
+  --format=custom --no-owner --no-privileges --file=/absolute/private/exit/magazine.dump
+```
+
+When `pg_dump` has exited 0, end the transaction with `ROLLBACK;` and leave the session with `\q`. A snapshot can be used only while the transaction that exported it is open, so a `pg_dump` that starts later fails rather than dumping another state. Restore the dump as in step 7. Steps 8 and 10 then compare each line of the new database with the line that the snapshot printed for it, not with a new count of the live old database. A difference means that the copy is incomplete: find out why before you continue. At cutover the old database is frozen, so steps 7, 8 and 10 run as written and compare with it directly.
+
 Also rehearse the fallback: restore the latest verified independent backup set with the [local restore drill](../backup-restore.md#repeatable-local-drill), using the encrypted-set source. That proves the set is usable before you depend on it.
 
-Step 10 and the reopen check the paused job with `backup:check`, which needs the job's checkout at the release that adds it (blog-0046.6) or later. If the job runs from an older checkout, update the checkout to the deployed application's revision before the freeze, as an ordinary change to the live job with its own check of the next scheduled run, not as part of the rehearsal. Then no paused job waits on that update later.
+Step 10 and the reopen check the paused job with `backup:check`, which needs the job's checkout at the release that adds it (blog-0046.6) or later. If the job runs from an older checkout, update the checkout to the deployed application's revision before the freeze, as an ordinary change to the live job with its own check of the next scheduled run, not as part of the rehearsal. When the deployed application itself predates blog-0046.6, its revision has no `backup:check` either, so copying it cannot provide the command. First deploy a release at or after blog-0046.6 with the [deployment runbook](deployment.md), still before the freeze, and then update the job's checkout to that revision. Then no paused job waits on that update later.
 
 Last, check that the live backup job is still as step 1 recorded it. The scheduler shows it enabled, not paused, with the schedule and the source file of step 1 (scheduler not chosen). That file still names the old database and the old bucket. This compares the file's database host, port and name, and its bucket's endpoint and name, with those of step 1's inventory, which you give it after the file. It prints only whether they match, or which of them differ, never a value from the file:
 
@@ -332,6 +360,8 @@ psql --dbname=service=magazine-new --no-psqlrc --tuples-only --no-align --comman
 
 **Pass:** the two lines are identical. A difference means a write reached the old database during the copy, or the restore was incomplete. Find out which before you continue.
 
+In the rehearsal of step 4, the old database is not frozen, so a valid copy can differ from a count of it taken now. There, compare the new database's line with the `counts` line that the dump's snapshot printed, as step 4 describes. At cutover, compare with the frozen old database as above.
+
 ## 9. Copy and check media originals
 
 Copy with an S3-compatible client that can read the old bucket and write the new one. rclone is one example, with both remotes in a private configuration file. First set three variables in the shell you run the move from: the private directory of [Connect to both databases](#connect-to-both-databases), and both buckets as rclone `remote:bucket` names. The commands below read them, so nothing in the commands needs editing:
@@ -420,7 +450,16 @@ The public cannot reach the new host until the write-enable checkpoint in step 1
 
    A kind that counts more than `0` keeps its check.
 
-   **Pass:** steps 6 and 7 of the deployment runbook pass against the new host, owner sign-in included, each content check in its empty state where its kind counts `0`: a published story with its images, the revision evidence for the new host's platform, both worker routes refusing calls without their credential, and the owner or a designated test owner signing in at `/owner/sign-in`, opening and previewing a story's draft, and signing out. The operator never handles the owner's password. In the health report, `checks.search.status` is `up` as well. Also check the redirects: an old slug answers `308` to the story's current path, a removed story answers `410`, `/blog/<slug>` answers `308` to `/stories/<slug>` for any slug, and HTTP and `www` reach the canonical HTTPS origin. From a machine that the firewall does not admit, the same `curl --resolve` request fails to connect. Remove the hosts-file entry afterwards.
+   **Pass:** steps 6 and 7 of the deployment runbook pass against the new host, owner sign-in included, each content check in its empty state where its kind counts `0`: a published story with its images, the revision evidence for the new host's platform, both worker routes refusing calls without their credential, and the owner or a designated test owner signing in at `/owner/sign-in`, opening and previewing a story's draft, and signing out. The operator never handles the owner's password. In the health report, `checks.search.status` is `up` as well. Also check the redirects: an old slug answers `308` to the story's current path, a removed story answers `410`, `/blog/<slug>` answers `308` to `/stories/<slug>` for any slug, and HTTP and `www` reach the canonical HTTPS origin. From a machine that the firewall does not admit, the same `curl --resolve` request fails to connect, or a shared proxy keeps it off the new host, as below. Remove the hosts-file entry afterwards.
+
+   **Behind a shared proxy.** Where the canonical name reaches a proxy or CDN that stays in place (step 11 item 1), that proxy may correctly keep answering a machine it does not admit with the old maintenance page, while only the verifying machine reaches the new application. That answer passes only when the proxy confirms that the request stayed off the new upstream. The maintenance page alone does not show it: a proxy can pass a request to the new application and answer with the maintenance page in place of the application's error. From a machine that the proxy does not admit, send the same request with a marker of your own, such as a random word, so that you can find it again:
+
+   ```sh
+   curl --silent --output /dev/null --write-out '%{http_code}\n' \
+     --resolve '<canonical-host>:443:<new-host-address>' 'https://<canonical-host>/api/health?exit-check=<random-word>'
+   ```
+
+   **Pass:** it prints `503`, and the proxy confirms that it answered the marked request without the new upstream, in whichever way it offers (proxy not chosen): a response header in which it names the upstream that answered, its access log line for the request, or the upstream identity that it records for the request. The confirmation shows no upstream, or one that is not the new host. Without that confirmation, or when it names the new host, the check fails: admit only the verifying machine to the new upstream, and check again. If the new host also has a public address of its own, the same request to that address must still fail to connect from that machine.
 
    Then check the rest of the [restore contract](../backup-restore.md#restore-drill), from the verifying machine and still closed to the public:
    - **Schedule records:** the owner's job view lists the scheduled stories that the copy holds, at their times.
@@ -478,7 +517,7 @@ The public cannot reach the new host until the write-enable checkpoint in step 1
      < /absolute/private/backup-source-new.json
    ```
 
-   **Pass:** the freeze record has the backup's settings line, the job's configuration names the new file, the job is still paused, and the check exits 0 with `{"status":"matched"}`. A different field, or a failure, means the job would back up or record against something else, or could not back up at all: correct the job's definition and check again. There is no fallback: a checkout from before the release that adds `backup:check` (blog-0046.6) has no such command, and a check of names alone would miss a source that `backup:create` refuses. If the job's checkout has no `backup:check`, stop: keep the job paused, update its checkout to this release or later, the same revision as the deployed application, and run the check again. Never resume the job without a `{"status":"matched"}` from it.
+   **Pass:** the freeze record has the backup's settings line, the job's configuration names the new file, the job is still paused, and the check exits 0 with `{"status":"matched"}`. A different field, or a failure, means the job would back up or record against something else, or could not back up at all: correct the job's definition and check again. There is no fallback: a checkout from before the release that adds `backup:check` (blog-0046.6) has no such command, and a check of names alone would miss a source that `backup:create` refuses. If the job's checkout has no `backup:check`, stop: keep the job paused, update its checkout to this release or later, the same revision as the deployed application, and run the check again. When the deployed application itself predates blog-0046.6, copying its revision cannot provide the command: step 4 first deploys a release at or after blog-0046.6 with the [deployment runbook](deployment.md), before the freeze, and then updates the job's checkout to that revision. Never resume the job without a `{"status":"matched"}` from it, even when that keeps the site in maintenance.
 
 **To go back instead**, reopen the old provider as at the end of [step 6](#6-freeze-the-old-provider), and drop the new database before you try again. That loses the checks' writes above, and only those; nothing on the old provider needs them, and the private directory still notes the export check.
 

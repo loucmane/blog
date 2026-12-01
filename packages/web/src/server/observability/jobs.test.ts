@@ -688,12 +688,13 @@ describe('owner view of backups and restore drills', () => {
 
     const view = projectRecoveryView({ backup: straddling, restoreDrill: null }, options)
 
+    // It finished within 24 hours: the next step asks for a newer backup, not why none finished.
     expect(view.backup).toMatchObject({
       ageMs: 24 * hour + 10 * minute,
       finding: 'stale',
+      nextStep: `Ask your maintainer to check the backup schedule and to take a newer backup, as ${recoveryRunbook} describes.`,
       summary: `The last backup started at <${at(-(24 * 60 + 10))}> and worked, but that is more than 24 hours ago.`,
     })
-    expect(view.backup.nextStep).toContain(recoveryRunbook)
   })
 
   it('says when the last run cannot be read, shows nothing from it, and leaves the other kind alone', () => {

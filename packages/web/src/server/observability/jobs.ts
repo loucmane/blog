@@ -453,7 +453,8 @@ function measurement(
 const backupSteps: Readonly<Record<OwnerBackupFinding, string>> = {
   last_run_failed: `Ask your maintainer to find out why the backup failed and run it again, as ${recoveryRunbook} describes.`,
   never_run: `Ask your maintainer to set up the daily backup that ${recoveryRunbook} describes.`,
-  stale: `Ask your maintainer to find out why no backup has finished since then and to run one, as ${recoveryRunbook} describes.`,
+  // Its age counts from its start, so a stale backup may have finished within the target.
+  stale: `Ask your maintainer to check the backup schedule and to take a newer backup, as ${recoveryRunbook} describes.`,
   unavailable: `Ask your maintainer to find out why the site cannot read its backup records, as ${recoveryRunbook} describes.`,
 }
 
