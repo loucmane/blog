@@ -62,6 +62,7 @@
     "brace-expansion@>=3.0.0 <3.0.9": "3.0.9",
     "brace-expansion@>=4.0.0 <5.0.12": "5.0.12",
     "browserslist@>=4.0.0 <4.28.7": "4.28.7",
+    "cross-spawn@>=7.0.0 <7.1.0": "7.1.2",
     "flatted@>=3.0.0 <3.4.2": "3.4.2",
     "fdir@6.5.0>picomatch": "4.0.4",
     "glob@>=10.2.0 <10.5.0": "10.5.0",
@@ -292,8 +293,8 @@
   "packageScriptsSha256": "59ace8ff4914ab0881d2127559ecebd68ddc28968e08e46555481b536cd8069e",
   "dependencyDeclarationsSha256": "d514fc4ece2fe9e116c643f40b59411c4d4687a26b05c0b35441c24d5dbfc152",
   "packageManifestSemanticsSha256": "95cb3c54f6ac689fe004fffac54f507997554b5637bb6bb023b3cab623497dfb",
-  "lockfileSha256": "ab886d6c921f6aa894168bd546cf4999f2e27e8498fd8c61f54f348f95134a99",
-  "workspaceFileSha256": "6206c4b5f97218f493f4a7af212eb887da858dd039db6b6cdcbcc935afed7ec2",
+  "lockfileSha256": "3779bfe66cf267b47628f44a4656ca828379dc881cfd52385fd0e62d88ec4004",
+  "workspaceFileSha256": "d56a72eb830aa45b412d29bdb780f878ab6a899e627b457bba139114b4560b5f",
   "actions": {
     "actions/checkout": {
       "release": "v7.0.0",
