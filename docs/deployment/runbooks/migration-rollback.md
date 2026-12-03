@@ -277,21 +277,24 @@ A whole-database restore moves the application to a new database, as a [provider
    [`restore-inventory.sh`](restore-inventory.sh) reads `magazine-old` and `magazine-new` in read-only transactions and changes nothing. On each side it lists the tables before it reads any, so a table that is missing on one side is reported as missing and not read, and the inventory goes on with the others. It identifies each row by its primary key. Each run writes its files into a new directory of its own inside `$private_dir/inventory`, named after the run's start time and process ID. `mkdir` refuses a directory that exists, so no two runs share a file, and a second run, at the same time or later, cannot change another run's files or verdict. The run prints `Run directory: <path>`, then the `report.txt` of that directory:
    - `missing in the frozen source: <table>` or `missing in the restored copy: <table>`;
    - `only in the frozen source: <table> <key>` for each row that the damaged database has and the restored copy lacks, in every table that both sides have;
-   - for the subscriber tables (`subscribers`, `subscriber_consents`, `subscription_events` and `subscription_tokens`), also `only in the restored copy: <table> <key>`; `differs between the two sides: <table> <key>` for a row that both sides hold under the same key with other contents, which it finds by a SHA-256 fingerprint of each row; and each subscriber whose address was erased on one side only.
+   - for the subscriber tables (`subscribers`, `subscriber_consents`, `subscription_events` and `subscription_tokens`), also `only in the restored copy: <table> <key>`; `differs between the two sides: <table> <key>` for a row that both sides hold under the same key with other contents, which it finds by a SHA-256 fingerprint of each row; and each subscriber whose address was erased on one side only;
+   - `erasure contradicted in the frozen source: subscribers <key>`, or `in the restored copy`, for each subscriber whose history on that side records an erasure that its rows there contradict: its row keeps an address, a `confirmed_at` or another status than `unsubscribed`, one of its consents is open, or a token of it is left.
 
    From the same snapshot, it also records facts about each subscriber record and each confirmation email of the outbox, which step 8 checks:
-   - its subscriber;
+   - its subscriber, and the consent that it names;
    - its status, type or purpose;
    - whether it is erased, withdrawn or consumed;
+   - for a subscription event, its place in the history of its subscriber, by `created_at`, then by ID;
    - fingerprints of the columns that the application never changes;
-   - a fingerprint of each time that the application sets, such as `confirmed_at` or an event's `created_at`, so that step 8 can match a change to the event that made it.
+   - a fingerprint of each time that the application sets, such as `confirmed_at`, a consent's `granted_at` or an event's `created_at`, so that step 8 can match a change to the event that made it.
 
    It never records an address or a token.
 
    The last line is the verdict:
    - `STOP: a table is missing on one side; no recorded evidence proves its rows`: stop, as step 8 says;
-   - `RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh`: reconcile them in step 8;
-   - `Inventory complete. Rows to account for: <n>`: no subscriber record differs. Account for the listed rows in step 8.
+   - `RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh`: reconcile them in step 8, which also stops on a contradicted erasure;
+   - `STOP: a database's rows contradict an erasure that its history records`: no subscriber record differs, but on one side or both, a subscriber's rows contradict the erasure that the history there records. Stop, as step 8 says;
+   - `Inventory complete. Rows to account for: <n>`: no subscriber record differs, and every erasure that each side's history records shows in that side's rows. Account for the listed rows in step 8.
 
    Without one of these lines the inventory did not complete: correct the cause and run it again. Keep the run's `report.txt` with the private incident record. Step 8 reads the run's other files, so delete them only once the restore is accepted.
 
@@ -304,16 +307,26 @@ A whole-database restore moves the application to a new database, as a [provider
    bash docs/deployment/runbooks/restore-reconcile.sh "$inventory_run" "$private_dir/reconcile"
    ```
 
-   [`restore-reconcile.sh`](restore-reconcile.sh) plans to make the restored copy's subscriber tables equal to the damaged database's, row by row, by identity. It does so only when the damaged database's own history, which is append-only, explains every difference as a change that the application made after the snapshot. The application writes a change and its event in one transaction, with one clock reading, so each changed field must match a new event that sets that field, at that event's time:
+   [`restore-reconcile.sh`](restore-reconcile.sh) plans to make the restored copy's subscriber tables equal to the damaged database's, row by row, by identity. It does so only when the damaged database's own history, which is append-only, explains every difference as changes that the application made after the snapshot. A "new" event is one that only the damaged database holds, matched by its ID. For each subscriber, the script starts from the restored copy's state of it: its row, its consents and its tokens. It then replays the subscriber's new events in the order of the damaged database's history, by `created_at`, then by ID, each as the application applies it:
+
+   | Event                    | Needs                                                                   | Changes the subscriber                                                                                         | Consents                                                    | Tokens                               |
+   | ------------------------ | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------ |
+   | `confirmation-requested` | no subscriber yet, or a `pending` or `unsubscribed` one with an address | creates it `pending`; makes an `unsubscribed` one `pending`, with `confirmed_at` and `unsubscribed_at` cleared | opens the new consent that it names, of the same subscriber | none                                 |
+   | `confirmed`              | a `pending` subscriber, and one of its consents                         | `confirmed`, `confirmed_at`                                                                                    | none                                                        | uses every unused confirmation token |
+   | `unsubscribed`           | a `pending` or `confirmed` subscriber                                   | `unsubscribed`, `unsubscribed_at`                                                                              | withdraws every open consent                                | uses every unused token              |
+   | `exported`               | an address                                                              | nothing                                                                                                        | none                                                        | none                                 |
+   | `erased`                 | an address                                                              | no address, no `confirmed_at`, `unsubscribed`, and `unsubscribed_at` when it had none                          | withdraws every open consent                                | deletes every token                  |
+
+   Every transition also sets `updated_at`. The application writes a change and its event in one transaction, with one clock reading, so each time that the replay sets, a consent's `granted_at` included, is the time of its event. The plan is ready only when all of these hold:
    - every subscriber, consent and subscription event of the restored copy is still in the damaged database, and no event changed;
-   - a new subscriber comes with the new `confirmation-requested` event that created it, at its creation time, and a new consent with the new `confirmation-requested` event that names it;
-   - a changed subscriber keeps its creation time, its other unchanging columns and its address, or its address was erased. A new status comes with the event that leads to it. `confirmed_at` changes only to the time of a new `confirmed` event, `unsubscribed_at` only to the time of a new `unsubscribed` or `erased` event, and `updated_at` only to the time of one of these or of a new request to subscribe again after an unsubscribe, which also clears `confirmed_at` and `unsubscribed_at`. An erasure clears `confirmed_at`. An export (`exported`) changes no field;
-   - a consent changes only by its withdrawal, at the time of a new `unsubscribed` or `erased` event. A token changes only by its use, at the time of a new `unsubscribed` event, or of a new `confirmed` event for a confirmation token;
-   - every subscriber that the damaged database's history records as erased, by a new `erased` event or an older one, has no address, no `confirmed_at` and the status `unsubscribed` there, no open consent and no token. This holds even when the subscriber's row is the same on both sides. A token that only the restored copy holds for such a subscriber is deleted, because erasure deletes every token.
+   - the replay ends with the damaged database's row, consents and tokens of each subscriber, exactly, and the columns that the application never changes, the address included, are unchanged, except that an erasure clears the address. So a new event whose effects the damaged database lacks stops the plan, as does a change that no new event makes, or a new event that the application never records in the state before it, such as a request of a confirmed subscriber. A subscriber without new events is the same on both sides;
+   - every consent names the same subscriber on both sides, and a new event names only consents of its own subscriber;
+   - a token that only the damaged database holds is the one row without an event, because issuing a token writes none, and the email with its link has already gone out. It must fit a point of the replayed history: a `pending` subscriber with that consent open for a confirmation token, or a `confirmed` one for an unsubscribe token. The events after that point use it as they use every token;
+   - on each side, every subscriber that the history there records as erased, by a new `erased` event or an older one, has no address, no `confirmed_at` and the status `unsubscribed` there, no open consent and no token. This holds even when the subscriber's rows are the same on both sides.
 
-   A "new" event is one that only the damaged database holds, matched by its ID. An erasure counts whether its event is new or not, because it says that the subscriber's data is gone. A token issued after the snapshot is carried without an event, because the email with its link has already gone out. A confirmation email of the outbox travels with the new consent it was queued for, in the state it has. Its handler checks the subscriber again before it sends. The plan carries no other row.
+   A confirmation email of the outbox travels with the new consent it was queued for, in the state it has. Its handler checks the subscriber again before it sends. The plan carries no other row.
 
-   Nothing is compared with the snapshot's time: a changed time is only matched with the time of an event in the damaged database's own history. So a privacy change stamped before `snapshotAt` and committed after it is carried like any other change.
+   Nothing is compared with the snapshot's time: the replay orders the new events by their own times, and matches each time only with the time of an event in the damaged database's own history. So a privacy change stamped before `snapshotAt` and committed after it is carried like any other change.
 
    The script reads the inventory's files, and both databases in read-only transactions for exactly the rows it plans. It changes nothing. It writes into a new run directory of its own inside `$private_dir/reconcile`, as the inventory does, and prints `Run directory: <path>`, then that directory's `summary.txt`:
    - one line for each planned row, `insert:`, `update:` or `delete:` with its table and key, in the order the plan applies them;
@@ -325,7 +338,7 @@ A whole-database restore moves the application to a new database, as a [provider
    - `plan.sql`, which holds the rows that the plan carries, addresses included, as hexadecimal bind parameters, so it never leaves the private directory;
    - `expected-report.txt`, the report that the inventory must print after the apply.
 
-   Keep `summary.txt` with the incident record. Delete the run's other files, `plan.sql` included, once the restore is accepted.
+   Keep `summary.txt` with the incident record. Delete the run's other files, `plan.sql` included, once the restore is accepted. A run that ends without its verdict line, on an error or a hangup, interrupt or termination signal, removes the working files that held rows. A run killed with `SIGKILL` cannot: delete its run directory.
 
    When the plan is ready, apply it to the restored copy in one transaction, while the copy is still closed to the public. Set `plan_run` to the run directory that the plan printed:
 
@@ -337,17 +350,24 @@ A whole-database restore moves the application to a new database, as a [provider
 
    **Pass:** `psql` exits 0 and prints `Plan applied: <k> rows as planned`, with the `<k>` of the summary.
 
-   Before it changes anything, the plan checks that it runs in one transaction, on the database that the inventory read as the restored copy. It locks the subscriber tables and the outbox against every other writer until it ends, before it reads any row. So no other session can change a row between the plan's checks and its changes: a session that writes to these tables meanwhile waits until the apply ends. The plan waits a minute at most for a session that is already writing to them, then fails. It then checks:
+   Before it changes anything, the plan checks that it runs in one transaction, and that the server would log none of its rows (see **Server log** below). It checks that it runs on the database that the inventory read as the restored copy. It locks the subscriber tables and the outbox against every other writer until it ends, before it reads any row. So no other session can change a row between the plan's checks and its changes: a session that writes to these tables meanwhile waits until the apply ends. The plan waits a minute at most for a session that is already writing to them, then fails. It then checks:
    - that every row it changes is still as the inventory read it;
    - that it carries the damaged database's rows unchanged;
    - that no address would be held by two subscribers;
-   - that every row it inserts names a subscriber, and a consent, that the restored copy then holds.
+   - that every row it inserts names a subscriber, and a consent of that same subscriber, that the restored copy then holds.
 
    So none of its statements fails on a constraint. After its changes, it checks that every planned row matches the damaged database. A failed check prints a fixed message, with a table and key at most, never a row. Any failure rolls the whole transaction back, and nothing changes: run the inventory and the plan again, once. A plan applies only once: a second apply fails its checks and changes nothing.
 
-   **Server log.** The rows that the plan carries travel only as bind parameters, so no statement's text holds an address or a token. The plan sets `log_parameter_max_length_on_error` to 0, so an error report leaves the parameters out, and its checks run before any change. So a failed apply puts no address in the PostgreSQL server log. Two things still can, so the restored copy's server log belongs to the private incident record:
-   - **Statement logging**, which writes each statement with its parameters: `log_statement` set to `mod` or `all`, `log_min_duration_statement` or statement sampling turned on, or an extension such as `auto_explain` or `pgaudit`. Before the apply, check these settings with `SHOW` in `psql --dbname=service=magazine-new --no-psqlrc`, or in the provider's console. Where you can, turn statement logging off for the apply.
-   - **An error that the checks do not foresee**, such as a constraint that the restored copy has and the damaged database lacks. Its detail can list a row.
+   **Server log.** The rows that the plan carries travel only as bind parameters, so no statement's text holds an address or a token. The plan sets `log_parameter_max_length_on_error` to 0, so an error report leaves the parameters out. Statement logging would still write every row that the plan loads, as a parameter. So before it loads any row, the plan reads the settings that apply to its session on the restored copy. It changes none of them, and it goes on only when all of these hold:
+   - `log_statement` is `none` or `ddl`, and `log_min_duration_statement` is `-1`;
+   - `log_min_duration_sample` is `-1` or `log_statement_sample_rate` is 0, and `log_transaction_sample_rate` is 0;
+   - `log_parameter_max_length` is 0, or statement logging is off as above;
+   - `debug_print_parse`, `debug_print_rewritten` and `debug_print_plan` are `off`;
+   - neither `auto_explain` nor `pgaudit` is loaded: neither is named in `shared_preload_libraries`, `session_preload_libraries` or `local_preload_libraries`, and neither has defined its own settings. A role that may not read the first two lists still sees those settings.
+
+   A setting that the role cannot read counts as logging. Otherwise the plan stops before it loads any row, with `restore-reconcile: the restored copy would log the rows of the plan (<settings>); turn that logging off and apply the plan again`. The message names the settings, never their values, and nothing changes. Never apply the plan with that logging on. Turn it off on the recovered database first, in the provider's console or with `ALTER DATABASE … SET`, for example `SET log_statement = 'none'`, which needs a role that may change that setting. Then apply the plan again: a new `psql` session reads the new settings. Set them back after the apply if the database needs them.
+
+   An error that the checks do not foresee, such as a constraint that the restored copy has and the damaged database lacks, can still list a row in its detail. So the restored copy's server log belongs to the private incident record.
 
    Then run the inventory again, and compare its report with the plan's expectation:
 
@@ -362,9 +382,14 @@ A whole-database restore moves the application to a new database, as a [provider
    Stop when any of these holds. Each is named in the verdict that reports it:
    - **A table is missing on one side** (the inventory's `STOP`), as after a down file that dropped it. What changed in that table after the snapshot is gone with it, and nothing recorded proves its rows. Only one thing would prove them: a complete copy of the table, taken from the damaged database after its last possible write and before the down file ran, with its row count and SHA-256 recorded at that time. No step here takes one. For the subscriber tables nothing else can stand in for it, because the 0008 down file also deletes every confirmation email of the outbox.
    - **The frozen source lacks privacy records that the restored copy holds** (the plan's `STOP`). This is a subscriber, consent or subscription event that only the restored copy holds, or a token that only it holds without an erasure of its subscriber in the damaged database's history. The damaged database's history is then incomplete, so a change after the snapshot may be lost as well.
-   - **A privacy record changed in a way the application never makes.** Examples are a consent with another consent version, a subscription event that differs, an address that changed or came back after an erasure, and a `confirmed_at` that changed with an export as the only new event, or to a time that no new `confirmed` event has.
-   - **A privacy change has no matching event in the frozen source's history.** Examples are a withdrawal without a new `unsubscribed` or `erased` event at its time, and a new status without the event that leads to it.
-   - **The frozen source's rows contradict an erasure that its history records.** The damaged database's history records the erasure of a subscriber, but its row still has an address, a `confirmed_at` or another status than `unsubscribed`, a consent is open, or a token is left. A damaged database can keep an erasure's event and lose its effect. Carrying the event alone would record an erasure while the address survives.
+   - **A privacy record changed in a way the application never makes.** Examples are:
+     - a consent with another consent version, or another subscriber, and a subscription event that differs;
+     - an address that changed or came back after an erasure;
+     - a new event whose effects the damaged database lacks, such as an unsubscribe of a reader who is still confirmed there, with an open consent and an unused token;
+     - a new event that the application never records in the state before it, such as a request of a confirmed subscriber, or a request or confirmation that names the consent of another subscriber;
+     - a `confirmed_at` at another time than its new `confirmed` event, and a token that only the damaged database holds, which no point of the replay lets the application issue as it stands.
+   - **A privacy change has no matching event in the frozen source's history.** Examples are a withdrawal without a new `unsubscribed` or `erased` event, a new status without the event that leads to it, and a `confirmed_at` that changed with an export as the only new event.
+   - **The frozen source's rows contradict an erasure that its history records**, or **the restored copy's rows** do, or, when no subscriber record differs, **a database's rows** do (the inventory's `STOP`). That side's history records the erasure of a subscriber, but its row there still has an address, a `confirmed_at` or another status than `unsubscribed`, a consent is open, or a token is left. A damaged database can keep an erasure's event and lose its effect: carrying the event alone would record an erasure while the address survives. A restored copy that contradicts its own history is no state to replay from.
    - **A database changed after the inventory**, or **the two sides' subscriber or outbox tables differ in their columns**. Run the inventory and the plan again once, and stop if the plan stops again.
    - The apply fails again, or `cmp` reports a difference.
    - You cannot account for every row left for the owner.

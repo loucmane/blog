@@ -7,7 +7,7 @@ import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
-import { Pool } from 'pg'
+import { Client, Pool } from 'pg'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { CURRENT_CONTENT_DOCUMENT_VERSION } from '../content/document'
@@ -330,6 +330,13 @@ describe('restore reconciliation on PostgreSQL 18', () => {
     return { id: reader.id, planRun: runDirectory(planned) ?? '' }
   }
 
+  /** A connection string for one of the fixture's databases. */
+  function databaseAt(name: string): string {
+    const target = new URL(databaseUrl)
+    target.pathname = `/${name}`
+    return target.href
+  }
+
   /** Waits until a session of the restored copy waits for a lock: `relation` or `transactionid`. */
   async function waitingFor(lock: 'relation' | 'transactionid'): Promise<void> {
     for (let attempt = 0; attempt < 400; attempt += 1) {
@@ -597,6 +604,192 @@ describe('restore reconciliation on PostgreSQL 18', () => {
       .concat(Object.values(files), Object.values(await runFiles(runDirectory(listed))))
       .join('\n')
     expect(shown).not.toContain(readers.erased)
+  }, 180_000)
+
+  it('stops on an unsubscribe that the frozen source records without its effects, and changes nothing', async () => {
+    const reader = await confirmedReader(readers.unsubscribes)
+    snapshot()
+    const restoredRows = await subscriberRows(restored)
+    expect(
+      await services(source, after).subscriptions.unsubscribe({ token: reader.tokens[1] }),
+    ).toBe('unsubscribed')
+    // The damage: the frozen source keeps the unsubscribe's event, but its reader is confirmed
+    // again, with the open consent and the unused unsubscribe token that the restored copy holds.
+    await source.query(
+      "UPDATE subscribers SET status = 'confirmed', unsubscribed_at = NULL, updated_at = $2 WHERE id = $1",
+      [reader.id, before],
+    )
+    await source.query(
+      'UPDATE subscriber_consents SET withdrawn_at = NULL WHERE subscriber_id = $1',
+      [reader.id],
+    )
+    await source.query(
+      "UPDATE subscription_tokens SET consumed_at = NULL WHERE subscriber_id = $1 AND purpose = 'unsubscribe'",
+      [reader.id],
+    )
+    const damaged = await subscriberRows(source)
+    for (const table of ['subscribers', 'subscriber_consents', 'subscription_tokens'] as const) {
+      expect(damaged[table]).toEqual(restoredRows[table])
+    }
+    expect(damaged.subscription_events).toHaveLength(
+      (restoredRows.subscription_events ?? []).length + 1,
+    )
+    const consent = await source.query<{ id: string }>(
+      'SELECT id FROM subscriber_consents WHERE subscriber_id = $1',
+      [reader.id],
+    )
+    const token = await source.query<{ token_hash: string }>(
+      "SELECT token_hash FROM subscription_tokens WHERE subscriber_id = $1 AND purpose = 'unsubscribe'",
+      [reader.id],
+    )
+
+    const listed = await inventory()
+    expect(listed.stdout.trimEnd().split('\n').at(-1)).toBe(
+      'RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh',
+    )
+    const planned = await reconcile(runDirectory(listed) ?? '')
+    expect(planned.status).toBe(0)
+    const files = await runFiles(runDirectory(planned))
+    // Replayed on the restored copy's state, the unsubscribe withdraws the consent, uses the token
+    // and ends the subscription, and the frozen source shows none of it.
+    expect(files['summary.txt']).toBe(
+      [
+        `stop: subscriber_consents ["${consent.rows[0]?.id ?? ''}"]: its new events withdraw this consent, but the frozen source holds it open`,
+        `stop: subscribers ["${reader.id}"]: its status is not the one that its new events lead to`,
+        `stop: subscription_tokens ["${token.rows[0]?.token_hash ?? ''}"]: its new events use this token, but the frozen source holds it unused`,
+        'STOP: a privacy record changed in a way the application never makes',
+        '',
+      ].join('\n'),
+    )
+    expect(Object.keys(files)).not.toContain('plan.sql')
+    // The restored copy is unchanged: it records no unsubscribe that never took effect.
+    expect(await subscriberRows(restored)).toEqual(restoredRows)
+    const shown = [listed, planned]
+      .flatMap((run) => [run.stdout, run.stderr])
+      .concat(Object.values(files), Object.values(await runFiles(runDirectory(listed))))
+      .join('\n')
+    expect(shown).not.toContain(readers.unsubscribes)
+    for (const secret of reader.tokens) expect(shown).not.toContain(secret)
+  }, 180_000)
+
+  it('stops at the inventory when both sides record an erasure that their rows contradict', async () => {
+    const id = await subscribe(before, readers.erased)
+    expect(
+      await services(source, before).owner.eraseSubscriber(readers.erased, readers.erased),
+    ).toBe('erased')
+    // The damage, before the snapshot: the address is back, and the erasure stays in the history.
+    // So both sides hold the same erased event and the same surviving address, and no subscriber
+    // record differs between them.
+    await source.query('UPDATE subscribers SET email_canonical = $2 WHERE id = $1', [
+      id,
+      readers.erased,
+    ])
+    snapshot()
+    const rows = await subscriberRows(restored)
+    expect(await subscriberRows(source)).toEqual(rows)
+
+    const listed = await inventory()
+    expect(listed.status).toBe(0)
+    const inventoried = await runFiles(runDirectory(listed))
+    expect(inventoried['report.txt']).toBe(
+      [
+        `erasure contradicted in the frozen source: subscribers ["${id}"]`,
+        `erasure contradicted in the restored copy: subscribers ["${id}"]`,
+        "STOP: a database's rows contradict an erasure that its history records",
+        '',
+      ].join('\n'),
+    )
+    const planned = await reconcile(runDirectory(listed) ?? '')
+    expect(planned).toEqual({
+      status: 1,
+      stdout: '',
+      stderr:
+        'restore-reconcile: the inventory verdict is not RECONCILE, so there is nothing to plan\n',
+    })
+    expect(await subscriberRows(restored)).toEqual(rows)
+    const shown = [listed.stdout, listed.stderr, ...Object.values(inventoried)].join('\n')
+    expect(shown).not.toContain(readers.erased)
+  }, 180_000)
+
+  it('names only consents of their own subscriber in the rows that it inserts, or fails and changes nothing', async () => {
+    const pending = await subscribe(before, readers.arrives)
+    const other = await confirmedReader(readers.unsubscribes)
+    snapshot()
+    // After the snapshot, the pending reader confirms: the plan inserts the confirmation, which
+    // names the reader's consent, and the token that it used.
+    const consent = await source.query<{ id: string }>(
+      'SELECT id FROM subscriber_consents WHERE subscriber_id = $1',
+      [pending],
+    )
+    const consentId = consent.rows[0]?.id ?? ''
+    const later = services(source, after).subscriptions
+    const issued = await later.prepareConfirmation({ subscriberId: pending, consentId })
+    expect(await later.confirm({ token: issued?.token })).toBe('confirmed')
+    const planned = await reconcile(runDirectory(await inventory()) ?? '')
+    expect(planned.stdout.trimEnd().split('\n').at(-1)).toBe(planReady(3))
+    // Then, in the restored copy, that consent comes to name the other reader.
+    await restored.query('UPDATE subscriber_consents SET subscriber_id = $2 WHERE id = $1', [
+      consentId,
+      other.id,
+    ])
+    const rows = await subscriberRows(restored)
+    const failed = await applyPlan(runDirectory(planned) ?? '')
+    expect(failed.status).toBe(3)
+    expect(failed.stderr).toContain(
+      'restore-reconcile: a row that the plan inserts names a subscriber, or a consent of its subscriber, that the restored copy would lack',
+    )
+    expect(await subscriberRows(restored)).toEqual(rows)
+  }, 180_000)
+
+  it('stops before it loads a row when the restored copy logs statements, and keeps the rows out of the server log', async () => {
+    const synthetic = address(`synthetic-${randomUUID()}`)
+    const marker = `marker-${randomUUID()}`
+    snapshot()
+    const arrives = await subscribe(after, synthetic)
+    const consent = await source.query<{ id: string }>(
+      'SELECT id FROM subscriber_consents WHERE subscriber_id = $1',
+      [arrives],
+    )
+    const issued = await services(source, after).subscriptions.prepareConfirmation({
+      subscriberId: arrives,
+      consentId: consent.rows[0]?.id ?? '',
+    })
+    expect(issued?.token).toHaveLength(43)
+    const planned = await reconcile(runDirectory(await inventory()) ?? '')
+    expect(planned.stdout.trimEnd().split('\n').at(-1)).toBe(planReady(5))
+
+    // Every new session of the restored copy logs its statements, with their parameters. The
+    // control shows it: a session's bound marker reaches the server log.
+    await admin.query(
+      `ALTER DATABASE ${quotedIdentifier(names.restored)} SET log_statement = 'all'`,
+    )
+    const control = new Client({ connectionString: databaseAt(names.restored) })
+    await control.connect()
+    try {
+      const shown = await control.query<{ log_statement: string }>('SHOW log_statement')
+      expect(shown.rows[0]?.log_statement).toBe('all')
+      await control.query('SELECT $1::text AS marker', [marker])
+    } finally {
+      await control.end()
+    }
+
+    const rows = await subscriberRows(restored)
+    const stopped = await applyPlan(runDirectory(planned) ?? '')
+    const message =
+      'restore-reconcile: the restored copy would log the rows of the plan (log_parameter_max_length, log_statement); turn that logging off and apply the plan again'
+    expect(stopped.status).toBe(3)
+    expect(stopped.stderr).toContain(message)
+    expect(`${stopped.stdout}${stopped.stderr}`).not.toContain(synthetic)
+    expect(await subscriberRows(restored)).toEqual(rows)
+    const log = await serverLog([marker, message])
+    for (const secret of [synthetic, hexadecimal(synthetic), issued?.token ?? '']) {
+      expect(log).not.toContain(secret)
+    }
+
+    // With that logging off again, the same plan applies.
+    await admin.query(`ALTER DATABASE ${quotedIdentifier(names.restored)} RESET log_statement`)
+    const applied = await applyPlan(runDirectory(planned) ?? '')
+    expect([applied.status, applied.stdout]).toEqual([0, 'Plan applied: 5 rows as planned\n'])
   }, 180_000)
 
   it('keeps addresses and tokens out of the PostgreSQL server log when an apply fails', async () => {

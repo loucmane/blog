@@ -36,34 +36,35 @@
 # keys and counts only, never an address or a token. A token row's key is the SHA-256 that the
 # database keeps in place of the token, which no link can use.
 #
-# The rules follow what the application does to each table (docs/worklog/blog-0046.9.md, Design).
-# A "new" event is one that the frozen source has and the restored copy lacks, by its ID. A changed
-# field must match a new event that sets it, at that event's time: the application writes the field
-# and the event in one transaction, with one clock reading. An erasure that the frozen source's
-# history records counts whether its event is new or not, because it means the data is gone.
+# The rules follow what the application does (docs/worklog/blog-0046.9.md, Design). A "new" event
+# is one that the frozen source has and the restored copy lacks, by its ID. For each subscriber the
+# plan starts from the restored copy's state of it, its row, consents and tokens, and replays its
+# new events in the order of the frozen source's history (created_at, then ID), each as the
+# application applies it, at the time of the event:
+#   confirmation-requested  needs no subscriber yet, which it creates pending, or a pending or
+#                           unsubscribed one with an address; it makes an unsubscribed one pending
+#                           and clears its confirmed_at and unsubscribed_at. It opens the consent it
+#                           names, a new one of the same subscriber.
+#   confirmed               needs a pending subscriber and names one of its consents. It sets
+#                           confirmed_at and uses every unused confirmation token.
+#   unsubscribed            needs a pending or confirmed subscriber. It sets unsubscribed_at,
+#                           withdraws every open consent and uses every unused token.
+#   exported                needs an address, and changes nothing.
+#   erased                  needs an address. It clears the address and confirmed_at, makes the
+#                           subscriber unsubscribed, sets unsubscribed_at when it has none,
+#                           withdraws every open consent and deletes every token.
+# Every transition also sets updated_at. The replayed row, consents and tokens must be the frozen
+# source's, and the columns that the application never changes must not change. So a subscriber
+# without new events is the same on both sides. The one exception is a token that only the frozen
+# source holds: issuing one writes no event, and the email that carries its link is already sent.
+# It must fit a point of the replayed history, a pending subscriber with that consent open for a
+# confirmation token or a confirmed one for an unsubscribe token, and be used as the events after
+# that point use every token.
 #   subscription_events   new events are inserted. An event only in the restored copy, or one whose
 #                         contents differ, stops: the history is append-only.
-#   subscribers           the frozen source's row replaces a changed one, and a new one is inserted.
-#                         The columns that the application never changes must not change, and the
-#                         address may only be erased. A new status needs the event that leads to it.
-#                         confirmed_at may become the time of a new "confirmed"; unsubscribed_at the
-#                         time of a new "unsubscribed" or of an erasure; updated_at the time of any
-#                         of those, or of a new request to subscribe again after an unsubscribe,
-#                         which also clears confirmed_at and unsubscribed_at. An erasure clears
-#                         confirmed_at. A new subscriber needs the "confirmation-requested" event that
-#                         created it, at its creation time. An export changes no field.
-#   subscriber_consents   a new consent needs a new "confirmation-requested" event that names it. A
-#                         consent may change only from open to withdrawn, at the time of a new
-#                         "unsubscribed" event or of an erasure of its subscriber.
-#   subscription_tokens   a new token is inserted: issuing one writes no event, and the email that
-#                         carries its link is already sent. A token may change only from unused to
-#                         consumed, at the time of a new "unsubscribed" event, or of a new
-#                         "confirmed" event for a confirmation token. A token only in the restored
-#                         copy is deleted when an erasure removed its subscriber's tokens.
-#   erasures              a subscriber that the frozen source's history records as erased has, in
-#                         the frozen source, no address, no confirmation time and the status
-#                         unsubscribed, no open consent and no token, whether or not its rows differ
-#                         from the restored copy.
+#   erasures              on each side, every subscriber that the history there records as erased
+#                         has no address, no confirmation time and the status unsubscribed, no open
+#                         consent and no token there, whether or not its rows differ.
 #   outbox_events         a new confirmation email whose consent the plan inserts travels with it.
 # Anything else stops, and one stop stops the whole plan, so that no privacy record is left behind.
 set -euo pipefail
@@ -100,8 +101,8 @@ for side in source restored; do
   awk -F'\t' -v tables="$subscriber_tables" '
     BEGIN {
       split(tables, list, "|"); for (n in list) subscriber[list[n]] = 1
-      fields["subscribers"] = 9; fields["subscriber_consents"] = 5
-      fields["subscription_events"] = 5; fields["subscription_tokens"] = 6
+      fields["subscribers"] = 9; fields["subscriber_consents"] = 6
+      fields["subscription_events"] = 6; fields["subscription_tokens"] = 7
       fields["outbox_events"] = 4
     }
     /^content\|/ { contents++ }
@@ -128,6 +129,7 @@ reason() {
     4) echo 'a database changed after the inventory' ;;
     5) echo "the two sides' subscriber or outbox tables differ in their columns" ;;
     6) echo "the frozen source's rows contradict an erasure that its history records" ;;
+    7) echo "the restored copy's rows contradict an erasure that its history records" ;;
   esac
 }
 
@@ -135,7 +137,7 @@ reason() {
 # the run. No plan.sql is written.
 stopped() {
   reasons=''
-  for number in 1 2 3 4 5 6; do
+  for number in 1 2 3 4 5 6 7; do
     if awk -F'\t' -v number="$number" '$1 == number { found = 1 } END { exit !found }' "$1"; then
       reasons="${reasons:+$reasons; }$(reason "$number")"
     fi
@@ -199,67 +201,357 @@ records "$inventory/restored.inventory" > restored.records
 #                        e confirmed_at, f unsubscribed_at, g updated_at, h hash of the columns that
 #                        the application never changes
 #   subscriber_consents  a subscriber, b open|withdrawn, c hash of the row without withdrawn_at,
-#                        d withdrawn_at
-#   subscription_events  a subscriber, b type, c consent or "-", d created_at
+#                        d withdrawn_at, e granted_at
+#   subscription_events  a subscriber, b type, c consent or "-", d created_at, e place in the
+#                        history of its subscriber on that side
 #   subscription_tokens  a subscriber, b purpose, c unused|consumed, d hash without consumed_at,
-#                        e consumed_at
+#                        e consumed_at, f consent or "-"
 #   outbox_events        a type, b subscriber, c consent or "-"
+#
+# The replayed state of the subscriber in hand: exists, status, address ("address" or "erased"),
+# created, confirmed, unsubscribed and updated, which are times as above; made when its first new
+# event created it; and set_<field> when a new event set that field, which tells a change that no
+# event explains (reason 3) from an event whose effect the frozen source lacks (reason 2). For each
+# of its consents: consent_held, consent_subscriber, withdrawn and withdrew (set by a new event),
+# granted, and the steps open_from and open_until between which it is open. For each of its tokens:
+# token_held, token_used, token_touched and token_gone (an erasure deleted it). Step p is the state
+# after p new events.
 awk -F'\t' -v OFS='\t' '
-  function stop(number, why) { print "stop", number, table, key, why }
-  function plan(phase, action) { print "plan", phase, action, table, key }
-  # Whether the frozen source has a new event of this type for this subscriber, or one at time `at`.
-  # An erasure counts whether or not the restored copy holds its event: the history of the frozen
-  # source then says that the data of the subscriber is gone.
-  function fresh(subscriber, type) {
-    return ((subscriber, type) in new_event) || (type == "erased" && (subscriber in erased))
+  function say(number, name, row, why) { print "stop", number, name, row, why }
+  function plan(phase, action, name, row) { print "plan", phase, action, name, row }
+  function has(side, name, row) { return (side, name, row) in held }
+  # Whether the consent `row` belongs to subscriber s in the replayed state.
+  function consent_of(s, row) { return consent_held[row] && consent_subscriber[row] == s }
+  # Withdraws every open consent of subscriber s at time `at`, by its p-th new event.
+  function withdraw_consents(s, at, p,   n, row) {
+    for (n = members["subscriber_consents", s]; n > 0; n--) {
+      row = member["subscriber_consents", s, n]
+      if (consent_of(s, row) && withdrawn[row] == "-") {
+        withdrawn[row] = at
+        withdrew[row] = 1
+        open_until[row] = p
+      }
+    }
   }
-  function fresh_at(subscriber, type, at) {
-    return ((subscriber, type, at) in new_event_at) ||
-      (type == "erased" && ((subscriber, at) in erased_at))
+  # Uses every unused token of subscriber s, or only those of `purpose`, at time `at`.
+  function use_tokens(s, at, purpose,   n, row) {
+    for (n = members["subscription_tokens", s]; n > 0; n--) {
+      row = member["subscription_tokens", s, n]
+      if (token_held[row] && !token_gone[row] && token_used[row] == "-" &&
+          (purpose == "" || b["R", "subscription_tokens", row] == purpose)) {
+        token_used[row] = at
+        token_touched[row] = 1
+      }
+    }
   }
-  # Whether a new event of one of the space-separated types happened at time `at`.
-  function set_at(subscriber, types, at,   list, n) {
-    for (n = split(types, list, " "); n > 0; n--) if (fresh_at(subscriber, list[n], at)) return 1
-    return 0
+  # Applies the new event `ev`, the p-th of subscriber s, to the replayed state as the application
+  # applies it, or returns why the application never records that event in that state.
+  function apply_event(s, ev, p,   type, at, consent, n) {
+    type = b["F", "subscription_events", ev]
+    at = d["F", "subscription_events", ev]
+    consent = c["F", "subscription_events", ev]
+    event_type[p] = type
+    event_at[p] = at
+    if (type == "confirmation-requested") {
+      if (consent == "-") return "this request names no consent"
+      if (exists && address == "erased") return "this request names an erased subscriber"
+      if (exists && status == "confirmed")
+        return "this request names a confirmed subscriber, for whom the application records no request"
+      if (!has("F", "subscriber_consents", consent))
+        return "this request names a consent that the frozen source lacks"
+      if (a["F", "subscriber_consents", consent] != s)
+        return "this request names a consent of another subscriber"
+      if (has("R", "subscriber_consents", consent) || (consent in opened))
+        return "this request names a consent that existed before it"
+      if (!exists) {
+        exists = made = 1
+        status = "pending"
+        address = "address"
+        created = at
+        confirmed = unsubscribed = "-"
+        updated = at
+        set_status = set_confirmed = set_unsubscribed = set_updated = 1
+      } else if (status == "unsubscribed") {
+        status = "pending"
+        confirmed = unsubscribed = "-"
+        updated = at
+        set_status = set_confirmed = set_unsubscribed = set_updated = 1
+      }
+      opened[consent] = consent_held[consent] = 1
+      consent_subscriber[consent] = s
+      granted[consent] = at
+      open_from[consent] = p
+      return ""
+    }
+    if (!exists) return "this event comes before the request that creates its subscriber"
+    if (address == "erased") return "this event follows the erasure of its subscriber"
+    if (type == "confirmed") {
+      if (status != "pending") return "this confirmation names a subscriber that is not pending"
+      if (!consent_of(s, consent)) return "this confirmation names no consent of its subscriber"
+      status = "confirmed"
+      confirmed = updated = at
+      set_status = set_confirmed = set_updated = 1
+      use_tokens(s, at, "confirm")
+      return ""
+    }
+    if (consent != "-") return "this event names a consent, which the application records only for a request or a confirmation"
+    if (type == "unsubscribed") {
+      if (status == "unsubscribed") return "this unsubscribe names a subscriber that is already unsubscribed"
+      status = "unsubscribed"
+      unsubscribed = updated = at
+      set_status = set_unsubscribed = set_updated = 1
+      withdraw_consents(s, at, p)
+      use_tokens(s, at, "")
+      return ""
+    }
+    if (type == "exported") return ""
+    if (type == "erased") {
+      for (n = members["subscription_tokens", s]; n > 0; n--) token_gone[member["subscription_tokens", s, n]] = 1
+      withdraw_consents(s, at, p)
+      address = "erased"
+      confirmed = "-"
+      status = "unsubscribed"
+      if (unsubscribed == "-") unsubscribed = at
+      updated = at
+      set_status = set_confirmed = set_unsubscribed = set_updated = 1
+      return ""
+    }
+    return "the application never records an event of this type"
   }
-  # Whether the subscriber asked to subscribe again after an unsubscribe: a new request, when it was
-  # unsubscribed with an address before the snapshot, or unsubscribed after it.
-  function asked_again(subscriber, status, address) {
-    return fresh(subscriber, "confirmation-requested") &&
-      ((status == "unsubscribed" && address == "address") || ((subscriber, "unsubscribed") in new_event))
+  # Why the field `name` of a subscriber differs from the frozen source: its new events set it to
+  # something else (reason 2), or none set it and it changed (reason 3). Sets the reason in number.
+  function unexplained(name, set) {
+    if (set) {
+      number = 2
+      return "its " name " is not what its new events make it"
+    }
+    number = 3
+    return "its " name " changed in a way that no new event explains"
   }
-  # Whether new events lead a subscriber from status `from` to status `to`.
-  function status_explained(subscriber, to, from, address) {
-    if (to == "confirmed") return fresh(subscriber, "confirmed")
-    if (to == "unsubscribed") return fresh(subscriber, "unsubscribed") || fresh(subscriber, "erased")
-    if (to == "pending") return asked_again(subscriber, from, address)
-    return 0
+  # Why the token `row` of subscriber s, which only the frozen source holds, fits no step of the
+  # replayed history, or "" when it fits one. Issuing a token writes no event, so any step can be
+  # the one: the application issues a confirmation token for an open consent of a pending
+  # subscriber, and an unsubscribe token to a confirmed one. The events after that step use it as
+  # they use every token. Sets the reason in number.
+  function issued(s, row, events,   purpose, consent, p, q, fits, at) {
+    purpose = b["F", "subscription_tokens", row]
+    consent = f["F", "subscription_tokens", row]
+    fits = 0
+    for (p = 0; p <= events; p++) {
+      if (!step_exists[p] || step_address[p] != "address") continue
+      if (purpose == "confirm") {
+        if (step_status[p] != "pending" || !consent_of(s, consent) || open_from[consent] < 0 ||
+            open_from[consent] > p || open_until[consent] <= p) continue
+      } else if (purpose != "unsubscribe" || step_status[p] != "confirmed" || consent != "-") continue
+      fits = 1
+      at = "-"
+      for (q = p + 1; q <= events && at == "-"; q++)
+        if (event_type[q] == "unsubscribed" || (event_type[q] == "confirmed" && purpose == "confirm"))
+          at = event_at[q]
+      if (at == e["F", "subscription_tokens", row]) return ""
+    }
+    number = 2
+    if (!fits) return "no state in the history of its subscriber lets the application issue this token"
+    if (e["F", "subscription_tokens", row] == "-") return "its new events would have used this token"
+    number = 3
+    return "no new confirmation or unsubscribe explains the use of this token"
   }
-  # Whether new events of the subscriber `key` explain the time `at` that the frozen source holds
-  # in a field: the time of a new event of one of the types `setters`, or none when `cleared` holds.
-  function time_explained(at, setters, cleared) {
-    if (at == "-") return cleared
-    return set_at(key, setters, at)
+  # The erasure rule of one side: every subscriber that the history there records as erased has
+  # there no address, no confirmation time and the status unsubscribed, no open consent and no
+  # token. The reason is 6 for the frozen source and 7 for the restored copy.
+  function erasure_rule(side, number,   joined, parts, s, n, row, history, holder, there) {
+    history = side == "F" ? "the history" : "the history of the restored copy"
+    holder = side == "F" ? "the frozen source" : "the restored copy"
+    there = side == "F" ? "" : " there"
+    for (joined in erased) {
+      split(joined, parts, SUBSEP)
+      if (parts[1] != side) continue
+      s = parts[2]
+      if (!has(side, "subscribers", s)) {
+        say(number, "subscribers", s, "an erasure of this subscriber is in " history ", but " holder " has no row for it")
+        contradicted[s] = 1
+      } else if (a[side, "subscribers", s] != "unsubscribed" || b[side, "subscribers", s] != "erased" ||
+                 e[side, "subscribers", s] != "-") {
+        say(number, "subscribers", s, "an erasure of this subscriber is in " history ", but its row" there " is not anonymized")
+        contradicted[s] = 1
+      }
+      for (n = members["subscriber_consents", s]; n > 0; n--) {
+        row = member["subscriber_consents", s, n]
+        if (has(side, "subscriber_consents", row) && b[side, "subscriber_consents", row] != "withdrawn") {
+          say(number, "subscriber_consents", row, "an erasure of its subscriber is in " history ", but this consent is open" there)
+          contradicted[s] = 1
+        }
+      }
+      for (n = members["subscription_tokens", s]; n > 0; n--) {
+        row = member["subscription_tokens", s, n]
+        if (has(side, "subscription_tokens", row)) {
+          say(number, "subscription_tokens", row, "an erasure of its subscriber is in " history ", but " holder " holds this token")
+          contradicted[s] = 1
+        }
+      }
+    }
   }
-  # Why the times of the frozen source row of the subscriber `key` cannot follow, by the transitions
-  # of the application, from a row with this status, address and times, or "" when they can.
-  function unexplained_time(status, address, confirmed, unsubscribed, updated,   again) {
-    again = asked_again(key, status, address)
-    if (e["F", table, key] != confirmed &&
-        !time_explained(e["F", table, key], "confirmed", again || fresh(key, "erased")))
-      return "its confirmed_at changed in a way that no new event explains"
-    if (f["F", table, key] != unsubscribed &&
-        !time_explained(f["F", table, key], "unsubscribed erased", again))
-      return "its unsubscribed_at changed in a way that no new event explains"
-    if (g["F", table, key] != updated &&
-        !time_explained(g["F", table, key], "confirmed unsubscribed erased" (again ? " confirmation-requested" : ""), 0))
-      return "its updated_at changed in a way that no new event explains"
-    return ""
-  }
-  # A confirmation uses the confirmation tokens of its subscriber, and an unsubscribe every token,
-  # at the time of its event.
-  function used(subscriber, purpose, at) {
-    return set_at(subscriber, (purpose == "confirm" ? "confirmed unsubscribed" : "unsubscribed"), at)
+  # The replay of subscriber s: its state in the restored copy, then its new events in the order of
+  # the history of the frozen source, each as the application applies it. The result must be its
+  # state in the frozen source, exactly. Prints the stops and the planned rows of s.
+  function replay(s,   events, p, q, row, n, why, inF, inR, same) {
+    events = new_events[s] + 0
+    for (p = 1; p <= events; p++) order[p] = new_event[s, p]
+    for (p = 2; p <= events; p++) {
+      row = order[p]
+      for (q = p - 1; q >= 1 && e["F", "subscription_events", order[q]] + 0 > e["F", "subscription_events", row] + 0; q--)
+        order[q + 1] = order[q]
+      order[q + 1] = row
+    }
+    exists = has("R", "subscribers", s)
+    status = a["R", "subscribers", s]
+    address = b["R", "subscribers", s]
+    created = c["R", "subscribers", s]
+    confirmed = e["R", "subscribers", s]
+    unsubscribed = f["R", "subscribers", s]
+    updated = g["R", "subscribers", s]
+    made = set_status = set_confirmed = set_unsubscribed = set_updated = 0
+    for (n = members["subscriber_consents", s]; n > 0; n--) {
+      row = member["subscriber_consents", s, n]
+      consent_held[row] = has("R", "subscriber_consents", row)
+      consent_subscriber[row] = s
+      withdrawn[row] = consent_held[row] ? d["R", "subscriber_consents", row] : "-"
+      withdrew[row] = 0
+      open_from[row] = consent_held[row] && withdrawn[row] == "-" ? 0 : -1
+      open_until[row] = events + 1
+    }
+    for (n = members["subscription_tokens", s]; n > 0; n--) {
+      row = member["subscription_tokens", s, n]
+      token_held[row] = has("R", "subscription_tokens", row)
+      token_used[row] = token_held[row] ? e["R", "subscription_tokens", row] : "-"
+      token_touched[row] = token_gone[row] = 0
+    }
+    step_exists[0] = exists
+    step_status[0] = status
+    step_address[0] = address
+    for (p = 1; p <= events; p++) {
+      why = apply_event(s, order[p], p)
+      if (why != "") {
+        say(2, "subscription_events", order[p], why)
+        return
+      }
+      step_exists[p] = exists
+      step_status[p] = status
+      step_address[p] = address
+    }
+
+    # The row.
+    inF = has("F", "subscribers", s)
+    inR = has("R", "subscribers", s)
+    same = inF && inR && hash["F", "subscribers", s] == hash["R", "subscribers", s]
+    number = 2
+    why = ""
+    if (!exists) {
+      if (inF) {
+        number = 3
+        why = "no new confirmation request explains this subscriber"
+      }
+    } else if (!inF) {
+      if (inR) {
+        number = 1
+        why = "only the restored copy holds this subscriber"
+      } else why = "a new request creates this subscriber, but the frozen source has no row for it"
+    } else if (inR && c["F", "subscribers", s] != c["R", "subscribers", s])
+      why = "the creation time of this subscriber changed"
+    else if (made && c["F", "subscribers", s] != created)
+      why = "no new confirmation request was made at the creation time of this subscriber"
+    else if (inR && h["F", "subscribers", s] != h["R", "subscribers", s])
+      why = "this subscriber changed in a column that the application never changes"
+    else if (address == "erased" && b["F", "subscribers", s] != "erased") {
+      if (inR && b["R", "subscribers", s] == "erased") why = "this subscriber has an address again after an erasure"
+      else why = "its new events erase this subscriber, but the frozen source keeps its address"
+    } else if (address != "erased" && b["F", "subscribers", s] == "erased") {
+      number = 3
+      why = "no erasure in the history explains this erasure"
+    } else if (inR && address != "erased" && d["F", "subscribers", s] != d["R", "subscribers", s])
+      why = "the address of this subscriber changed"
+    else if (status != a["F", "subscribers", s]) {
+      if (set_status) why = "its status is not the one that its new events lead to"
+      else {
+        number = 3
+        why = "no new event explains the status of this subscriber"
+      }
+    } else if (confirmed != e["F", "subscribers", s]) why = unexplained("confirmed_at", set_confirmed)
+    else if (unsubscribed != f["F", "subscribers", s]) why = unexplained("unsubscribed_at", set_unsubscribed)
+    else if (updated != g["F", "subscribers", s]) why = unexplained("updated_at", set_updated)
+    if (why != "") say(number, "subscribers", s, why)
+    else if (exists && !same) plan(inR ? 1 : 2, inR ? "update" : "insert", "subscribers", s)
+
+    # The consents. One that the restored copy holds keeps every column but withdrawn_at, and a
+    # withdrawn one never changes again.
+    for (n = members["subscriber_consents", s]; n > 0; n--) {
+      row = member["subscriber_consents", s, n]
+      inF = has("F", "subscriber_consents", row)
+      inR = has("R", "subscriber_consents", row)
+      same = inF && inR && hash["F", "subscriber_consents", row] == hash["R", "subscriber_consents", row]
+      number = 2
+      why = ""
+      if (!inF) {
+        number = 1
+        why = "only the restored copy holds this consent"
+      } else if (!inR && !(row in opened)) {
+        number = 3
+        why = "no new confirmation request names this consent"
+      } else if (inR && (c["F", "subscriber_consents", row] != c["R", "subscriber_consents", row] ||
+                         (d["R", "subscriber_consents", row] != "-" &&
+                          d["F", "subscriber_consents", row] != d["R", "subscriber_consents", row])))
+        why = "this consent changed in more than its withdrawal"
+      else if (!inR && e["F", "subscriber_consents", row] != granted[row])
+        why = "this consent was not granted at the time of the request that names it"
+      else if (withdrawn[row] != d["F", "subscriber_consents", row]) {
+        if (!withdrew[row]) {
+          number = 3
+          why = "no new unsubscribe or erasure explains this withdrawal"
+        } else if (d["F", "subscriber_consents", row] == "-")
+          why = "its new events withdraw this consent, but the frozen source holds it open"
+        else why = "this consent was withdrawn at another time than its new events withdraw it"
+      }
+      if (why != "") say(number, "subscriber_consents", row, why)
+      else if (!same) {
+        plan(inR ? 3 : 4, inR ? "update" : "insert", "subscriber_consents", row)
+        if (!inR) inserted_consent[row] = 1
+      }
+    }
+
+    # The tokens. One that the restored copy holds keeps every column but consumed_at, and a used
+    # one never changes again.
+    for (n = members["subscription_tokens", s]; n > 0; n--) {
+      row = member["subscription_tokens", s, n]
+      inF = has("F", "subscription_tokens", row)
+      inR = has("R", "subscription_tokens", row)
+      same = inF && inR && hash["F", "subscription_tokens", row] == hash["R", "subscription_tokens", row]
+      number = 2
+      why = ""
+      if (!inF) {
+        if (token_gone[row]) {
+          plan(6, "delete", "subscription_tokens", row)
+          continue
+        }
+        number = 1
+        why = "only the restored copy holds this token, and no erasure explains that"
+      } else if (inR) {
+        if (d["F", "subscription_tokens", row] != d["R", "subscription_tokens", row] ||
+            (e["R", "subscription_tokens", row] != "-" &&
+             e["F", "subscription_tokens", row] != e["R", "subscription_tokens", row]))
+          why = "this token changed in more than its use"
+        else if (token_gone[row]) why = "its new events erase its subscriber, but the frozen source holds this token"
+        else if (token_used[row] != e["F", "subscription_tokens", row]) {
+          if (!token_touched[row]) {
+            number = 3
+            why = "no new confirmation or unsubscribe explains the use of this token"
+          } else if (e["F", "subscription_tokens", row] == "-")
+            why = "its new events use this token, but the frozen source holds it unused"
+          else why = "this token was used at another time than its new events use it"
+        }
+      } else why = issued(s, row, events)
+      if (why != "") say(number, "subscription_tokens", row, why)
+      else if (!same) plan(inR ? 7 : 8, inR ? "update" : "insert", "subscription_tokens", row)
+    }
   }
   FILENAME == ARGV[1] || FILENAME == ARGV[2] {
     side = FILENAME == ARGV[1] ? "F" : "R"
@@ -277,148 +569,51 @@ awk -F'\t' -v OFS='\t' '
     next
   }
   { space = index($0, " "); owner[substr($0, 1, space - 1), substr($0, space + 1)] = 1 }
-  # Passes over the rows of one table, setting table, key, inF, inR and same.
-  function pass_rows(name,   joined, parts) {
-    count = 0
+  END {
+    # Whose each record is, every erasure in the history of each side, and the new events of each
+    # subscriber. A consent or token that names another subscriber on each side stops.
     for (joined in rows) {
       split(joined, parts, SUBSEP)
-      if (parts[1] != name) continue
-      count++
-      pass_key[count] = parts[2]
-    }
-    table = name
-    return count
-  }
-  function select_row(n) {
-    key = pass_key[n]
-    inF = ("F", table, key) in held
-    inR = ("R", table, key) in held
-    same = inF && inR && hash["F", table, key] == hash["R", table, key]
-  }
-  END {
-    # Events first: the new ones are the evidence for every other rule. Every erasure in the history
-    # of the frozen source counts as well, new or not.
-    for (n = pass_rows("subscription_events"); n > 0; n--) {
-      select_row(n)
-      if (inF && b["F", table, key] == "erased") {
-        erased[a["F", table, key]] = 1
-        erased_at[a["F", table, key], d["F", table, key]] = 1
-      }
-      if (same) continue
-      if (!inF) stop(1, "only the restored copy holds this event")
-      else if (inR) stop(2, "this event differs between the two sides")
-      else {
-        subscriber = a["F", table, key]
-        new_event[subscriber, b["F", table, key]] = 1
-        new_event_at[subscriber, b["F", table, key], d["F", table, key]] = 1
-        any_new_event[subscriber] = 1
-        if (b["F", table, key] == "confirmation-requested") requested[c["F", table, key]] = 1
-        plan(5, "insert")
-      }
-    }
-    # An erasure leaves no personal data in the frozen source: the row of the subscriber has no
-    # address, no confirmation time and the status unsubscribed. A row that contradicts it stops,
-    # whether or not it differs from the restored copy, so that no plan records an erasure while
-    # the address survives.
-    table = "subscribers"
-    for (key in erased) {
-      if (!(("F", table, key) in held))
-        stop(6, "an erasure of this subscriber is in the history, but the frozen source has no row for it")
-      else if (a["F", table, key] != "unsubscribed" || b["F", table, key] != "erased" ||
-               e["F", table, key] != "-")
-        stop(6, "an erasure of this subscriber is in the history, but its row is not anonymized")
-    }
-    for (n = pass_rows("subscriber_consents"); n > 0; n--) {
-      select_row(n)
-      subscriber = a["F", table, key]
-      if (inF && (subscriber in erased) && b["F", table, key] != "withdrawn") {
-        stop(6, "an erasure of its subscriber is in the history, but this consent is open")
+      name = parts[1]
+      row = parts[2]
+      inF = has("F", name, row)
+      inR = has("R", name, row)
+      if (name == "subscribers") {
+        subject[row] = 1
         continue
       }
-      if (same) continue
-      if (!inF) stop(1, "only the restored copy holds this consent")
-      else if (inR) {
-        if (c["F", table, key] != c["R", table, key] || b["R", table, key] != "open" ||
-            b["F", table, key] != "withdrawn") stop(2, "this consent changed in more than its withdrawal")
-        else if (!set_at(subscriber, "unsubscribed erased", d["F", table, key]))
-          stop(3, "no new unsubscribe or erasure explains this withdrawal")
-        else plan(3, "update")
-      } else if (!(key in requested)) stop(3, "no new confirmation request names this consent")
-      else if (b["F", table, key] == "withdrawn" &&
-               !set_at(subscriber, "unsubscribed erased", d["F", table, key]))
-        stop(3, "no new unsubscribe or erasure explains this withdrawal")
-      else {
-        inserted_consent[key] = 1
-        plan(4, "insert")
-      }
-    }
-    for (n = pass_rows("subscribers"); n > 0; n--) {
-      select_row(n)
-      if (same) continue
-      status = a["F", table, key]
-      erasure = b["F", table, key] == "erased"
-      if (!inF) stop(1, "only the restored copy holds this subscriber")
-      else if (inR) {
-        if (c["F", table, key] != c["R", table, key]) stop(2, "the creation time of this subscriber changed")
-        else if (h["F", table, key] != h["R", table, key])
-          stop(2, "this subscriber changed in a column that the application never changes")
-        else if (b["R", table, key] == "erased" && !erasure)
-          stop(2, "this subscriber has an address again after an erasure")
-        else if (b["R", table, key] != "erased" && !erasure && d["F", table, key] != d["R", table, key])
-          stop(2, "the address of this subscriber changed")
-        else if (erasure && b["R", table, key] != "erased" && !fresh(key, "erased"))
-          stop(3, "no erasure in the history explains this erasure")
-        else if (status != a["R", table, key] &&
-                 !status_explained(key, status, a["R", table, key], b["R", table, key]))
-          stop(3, "no new event explains the status of this subscriber")
-        else if ((why = unexplained_time(a["R", table, key], b["R", table, key], e["R", table, key],
-                                         f["R", table, key], g["R", table, key])) != "")
-          stop(2, why)
-        else if (!(key in any_new_event) && !(key in erased)) stop(3, "no new event explains this change")
-        else plan(1, "update")
-      } else if (!fresh(key, "confirmation-requested"))
-        stop(3, "no new confirmation request explains this subscriber")
-      else if (!set_at(key, "confirmation-requested", c["F", table, key]))
-        stop(2, "no new confirmation request was made at the creation time of this subscriber")
-      else if (erasure && !fresh(key, "erased")) stop(3, "no erasure in the history explains this erasure")
-      else if (status != "pending" && !status_explained(key, status, "pending", "address"))
-        stop(3, "no new event explains the status of this subscriber")
-      else if ((why = unexplained_time("pending", "address", "-", "-", c["F", table, key])) != "")
-        stop(2, why)
-      else plan(2, "insert")
-    }
-    for (n = pass_rows("subscription_tokens"); n > 0; n--) {
-      select_row(n)
-      subscriber = a["F", table, key]
-      if (inF && (subscriber in erased)) {
-        stop(6, "an erasure of its subscriber is in the history, but the frozen source holds this token")
+      if (name != "subscriber_consents" && name != "subscription_events" && name != "subscription_tokens")
         continue
-      }
-      if (same) continue
-      if (!inF) {
-        subscriber = a["R", table, key]
-        if ((subscriber in erased) && b["F", "subscribers", subscriber] == "erased") plan(6, "delete")
-        else stop(1, "only the restored copy holds this token, and no erasure explains that")
-        continue
-      }
-      if (inR) {
-        if (d["F", table, key] != d["R", table, key] || c["R", table, key] != "unused" ||
-            c["F", table, key] != "consumed") stop(2, "this token changed in more than its use")
-        else if (!used(subscriber, b["F", table, key], e["F", table, key]))
-          stop(3, "no new confirmation or unsubscribe explains the use of this token")
-        else plan(7, "update")
-      } else if (c["F", table, key] == "consumed" && !used(subscriber, b["F", table, key], e["F", table, key]))
-        stop(3, "no new confirmation or unsubscribe explains the use of this token")
-      else plan(8, "insert")
+      if (inF) subject[a["F", name, row]] = 1
+      if (inR) subject[a["R", name, row]] = 1
+      s = inF ? a["F", name, row] : a["R", name, row]
+      if (name == "subscription_events") {
+        if (inF && b["F", name, row] == "erased") erased["F", a["F", name, row]] = 1
+        if (inR && b["R", name, row] == "erased") erased["R", a["R", name, row]] = 1
+        if (inF && inR && hash["F", name, row] == hash["R", name, row]) continue
+        if (!inF) say(1, name, row, "only the restored copy holds this event")
+        else if (inR) say(2, name, row, "this event differs between the two sides")
+        else {
+          new_event[s, ++new_events[s]] = row
+          plan(5, "insert", name, row)
+        }
+      } else if (inF && inR && a["F", name, row] != a["R", name, row])
+        say(2, name, row, (name == "subscriber_consents" ? "this consent" : "this token") " names another subscriber on each side")
+      else member[name, s, ++members[name, s]] = row
     }
+    # Each side must show every erasure that its history records, even where both sides hold the
+    # same rows: a damaged database can keep the event of an erasure and lose its effect.
+    erasure_rule("F", 6)
+    erasure_rule("R", 7)
+    for (s in subject) if (!(s in contradicted)) replay(s)
     # A new confirmation email travels with the consent it was queued for.
-    table = "outbox_events"
     for (joined in owner) {
       split(joined, parts, SUBSEP)
-      key = parts[2]
-      if (parts[1] == table && (("F", table, key) in held) &&
-          a["F", table, key] == "email.subscription-confirm" && (c["F", table, key] in inserted_consent))
-        plan(9, "insert")
+      row = parts[2]
+      if (parts[1] == "outbox_events" && has("F", "outbox_events", row) &&
+          a["F", "outbox_events", row] == "email.subscription-confirm" &&
+          (c["F", "outbox_events", row] in inserted_consent))
+        plan(9, "insert", "outbox_events", row)
     }
   }' source.records restored.records "$inventory/only-in-source.rows" > decisions
 
@@ -509,10 +704,16 @@ current() {
   psql --dbname="service=$1" --no-psqlrc --variable=ON_ERROR_STOP=1 --variable=VERBOSITY=terse \
     --variable="side=$2" --quiet --tuples-only --no-align --file=- < current.sql
 }
-# The frozen source's rows, addresses included, are in source.current and then in contents.sql.
-# plan.sql is the only file that keeps them: these working files go when the run ends, however it
-# ends.
-trap 'rm -f "$directory/source.current" "$directory/contents.sql" "$directory/statements.sql"' EXIT
+# The frozen source's rows, addresses included, are in source.current, then in contents.sql and in
+# plan.partial while the plan is written. plan.sql is the only file that keeps them: these working
+# files go when the run ends, however it ends. A hangup, an interrupt or a termination signal ends
+# the run through the EXIT trap, once the command that the run waits for has returned. Nothing can
+# trap SIGKILL: after it, these files stay in this run's private directory, which has no verdict,
+# and the runbook says to delete that directory.
+trap 'rm -f "$directory/source.current" "$directory/contents.sql" "$directory/statements.sql" "$directory/plan.partial"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 current magazine-old source > source.current
 current magazine-new restored > restored.current
 for side in source restored; do
@@ -587,6 +788,57 @@ SQL
 -- --single-transaction command of migration-rollback.md, step 8. Outside a transaction block the
 -- SAVEPOINT fails, and nothing runs.
 SAVEPOINT restore_reconcile;
+-- Before it loads any row, the plan makes sure that the server would log none. Statement logging
+-- writes each statement's parameters, and the rows travel as parameters; auto_explain, pgaudit and
+-- the debug_print settings write statements or plans. It reads the settings that apply to this
+-- session, and changes nothing. A setting that this role cannot read counts as logging, except the
+-- preload lists, which only a privileged role can read: a module that they load also defines its
+-- own settings, which every role can read. Otherwise it stops with a fixed message that names the
+-- settings, never their values.
+DO $restore_reconcile_log$
+DECLARE
+  logging text;
+BEGIN
+  WITH setting (name, value) AS (
+    SELECT s.name, s.setting FROM pg_settings AS s
+  ), statements (name) AS (
+    -- pg_settings gives each value as text in its base unit, a rate of zero as 0.
+    SELECT r.name
+      FROM (VALUES ('log_statement', ARRAY['none', 'ddl']),
+                   ('log_min_duration_statement', ARRAY['-1']),
+                   ('log_transaction_sample_rate', ARRAY['0'])) AS r (name, quiet)
+     WHERE NOT EXISTS (SELECT 1 FROM setting AS s WHERE s.name = r.name AND s.value = ANY (r.quiet))
+    UNION ALL
+    SELECT 'log_min_duration_sample'
+     WHERE NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_min_duration_sample' AND value = '-1')
+       AND NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_statement_sample_rate' AND value = '0')
+  ), flagged (name) AS (
+    SELECT name FROM statements
+    UNION ALL
+    -- Parameters reach the log only through statement logging: this adds to the names above.
+    SELECT 'log_parameter_max_length'
+     WHERE EXISTS (SELECT 1 FROM statements)
+       AND NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_parameter_max_length' AND value = '0')
+    UNION ALL
+    SELECT r.name
+      FROM (VALUES ('debug_print_parse'), ('debug_print_rewritten'), ('debug_print_plan')) AS r (name)
+     WHERE NOT EXISTS (SELECT 1 FROM setting AS s WHERE s.name = r.name AND s.value = 'off')
+    UNION ALL
+    SELECT m.name
+      FROM (VALUES ('auto_explain'), ('pgaudit')) AS m (name)
+     WHERE EXISTS (SELECT 1
+                     FROM setting AS s
+                    WHERE s.name LIKE m.name || '.%'
+                       OR (s.name IN ('shared_preload_libraries', 'session_preload_libraries',
+                                      'local_preload_libraries')
+                           AND position(m.name IN s.value) > 0))
+  )
+  SELECT string_agg(name, ', ' ORDER BY name) INTO logging FROM flagged;
+  IF logging IS NOT NULL THEN
+    RAISE EXCEPTION 'restore-reconcile: the restored copy would log the rows of the plan (%); turn that logging off and apply the plan again', logging;
+  END IF;
+END
+$restore_reconcile_log$;
 -- Until the transaction ends, no other session can change the subscriber tables or the outbox, so
 -- the rows that the checks read are the rows that the statements change. The lock comes before any
 -- statement reads a row, so that at any isolation level the checks see every change committed
@@ -617,8 +869,9 @@ SQL
 -- Before the apply, each planned row must hold the fingerprint that the inventory read on the
 -- restored copy, or be absent when the plan inserts it, and each row that the plan writes must be
 -- the frozen source's row as the plan read it. After the plan, no address may be held by two
--- subscribers, and each row that it inserts must name a subscriber, and a consent, that the
--- restored copy then holds: so no statement fails on a constraint, whose error could show a row.
+-- subscribers, and each row that it inserts must name a subscriber, and a consent of that same
+-- subscriber, that the restored copy then holds: so no statement fails on a constraint, whose error
+-- could show a row, and no event or token names the consent of another subscriber.
 -- After the apply, each planned row must hold the frozen source's fingerprint, or be absent when
 -- the plan deletes it. Both checks also make sure that the plan runs on the database that the
 -- inventory read as the restored copy. A failed check names a table and a key at most.
@@ -668,30 +921,42 @@ BEGIN
                HAVING count(*) > 1) THEN
       RAISE EXCEPTION 'restore-reconcile: after the plan, two subscribers would hold the same address';
     END IF;
-    IF EXISTS (WITH held (table_name, id) AS (
-                 SELECT 'subscribers', s.id FROM public.subscribers AS s
-                 UNION ALL
-                 SELECT 'subscriber_consents', c.id FROM public.subscriber_consents AS c
-                 UNION ALL
-                 SELECT p.table_name, p.row_key::json ->> 0
+    -- held: the subscribers and consents that the restored copy holds after the plan, each with its
+    -- subscriber: the rows that the plan leaves, and those that it writes.
+    IF EXISTS (WITH written AS (
+                 SELECT p.table_name, p.row_key::json ->> 0 AS id, p.planned_action,
+                        convert_from(decode(p.content, 'hex'), 'UTF8')::jsonb AS fields
                    FROM pg_temp.restore_reconcile_rows AS p
-                  WHERE p.planned_action = 'insert')
+                  WHERE p.planned_action <> 'delete'
+               ), held (table_name, id, subscriber_id) AS (
+                 SELECT 'subscribers', s.id, s.id
+                   FROM public.subscribers AS s
+                  WHERE NOT EXISTS (SELECT 1 FROM written AS w
+                                     WHERE w.table_name = 'subscribers' AND w.id = s.id)
+                 UNION ALL
+                 SELECT 'subscriber_consents', c.id, c.subscriber_id
+                   FROM public.subscriber_consents AS c
+                  WHERE NOT EXISTS (SELECT 1 FROM written AS w
+                                     WHERE w.table_name = 'subscriber_consents' AND w.id = c.id)
+                 UNION ALL
+                 SELECT w.table_name, w.id, coalesce(w.fields ->> 'subscriber_id', w.id)
+                   FROM written AS w
+                  WHERE w.table_name IN ('subscribers', 'subscriber_consents'))
                SELECT 1
-                 FROM pg_temp.restore_reconcile_rows AS p
-                CROSS JOIN LATERAL (
-                      SELECT convert_from(decode(p.content, 'hex'), 'UTF8')::jsonb AS fields) AS written
-                WHERE p.planned_action = 'insert'
-                  AND p.table_name IN ('subscriber_consents', 'subscription_events', 'subscription_tokens')
+                 FROM written AS w
+                WHERE w.planned_action = 'insert'
+                  AND w.table_name IN ('subscriber_consents', 'subscription_events', 'subscription_tokens')
                   AND (NOT EXISTS (SELECT 1
                                      FROM held AS h
                                     WHERE h.table_name = 'subscribers'
-                                      AND h.id = (written.fields ->> 'subscriber_id'))
-                       OR (written.fields ->> 'consent_id') IS NOT NULL
+                                      AND h.id = (w.fields ->> 'subscriber_id'))
+                       OR (w.fields ->> 'consent_id') IS NOT NULL
                           AND NOT EXISTS (SELECT 1
                                             FROM held AS h
                                            WHERE h.table_name = 'subscriber_consents'
-                                             AND h.id = (written.fields ->> 'consent_id')))) THEN
-      RAISE EXCEPTION 'restore-reconcile: a row that the plan inserts names a subscriber or consent that the restored copy would lack';
+                                             AND h.id = (w.fields ->> 'consent_id')
+                                             AND h.subscriber_id = (w.fields ->> 'subscriber_id')))) THEN
+      RAISE EXCEPTION 'restore-reconcile: a row that the plan inserts names a subscriber, or a consent of its subscriber, that the restored copy would lack';
     END IF;
   END IF;
   RETURN (SELECT count(*) FROM pg_temp.restore_reconcile_rows);
