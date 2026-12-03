@@ -2,7 +2,7 @@
 
 **Status:** Canonical requirements; implementation provisional
 
-**Updated:** 2026-11-26
+**Updated:** 2026-12-01
 
 ## Task 42 Foundation
 
@@ -405,7 +405,7 @@ environment variable configures them.
 | --- | --- | --- | --- |
 | `backup` | `never_run` | No `backup:create` run is recorded. | Schedule [the independent backup](#run-the-independent-backup) with `DATABASE_URL` set, and check its exit status. |
 | `backup` | `last_run_failed` | The latest backup failed. | Read its fixed failure code in the command output or the maintainer details on `/owner/jobs`, apply its step under [Prune Retention](#prune-retention), then rerun the backup. |
-| `backup` | `stale` | The latest backup started more than 24 hours ago. Its snapshot dates from just after that, so a restore would miss the 24-hour target even if the backup finished more recently. | Check the scheduler and the last exit status (including `3`), then run a backup now. |
+| `backup` | `stale` | The latest backup started more than 24 hours ago, however recently it finished. Its snapshot dates from just after that start, so the newest recovery point may be older than the 24-hour target. The age counts from the start, a safe upper bound on how old that recovery point is. | Check the backup schedule and the last exit status (including `3`), then run a backup now for a newer recovery point. |
 | `restoreDrill` | `never_run` | No restore drill is recorded. | Run the [repeatable local drill](#repeatable-local-drill) with `DATABASE_URL` set. |
 | `restoreDrill` | `last_run_failed` | The latest drill failed for a reason other than its recovery targets. | Follow [Responding To A Failed Drill](#responding-to-a-failed-drill), then rerun into new targets. |
 | `restoreDrill` | `targets_missed` | The latest drill missed the 24-hour RPO or the four-hour RTO, or no longer meets them. | Correct the backup cadence (`rpo_exceeded`) or the restore path (`rto_exceeded`), then rerun the drill. |
@@ -415,11 +415,13 @@ environment variable configures them.
 
 A backup's age runs from its start and a drill's from its finish. With one backup a day, the
 backup check therefore reports `stale` for about the length of each run: from 24 hours after the
-previous backup started until the next one is recorded. In that window a restore really would
-lose more than 24 hours, because the newest snapshot is that old. To keep the check `up`, start
-backups more often than every 24 hours, for example every 12 hours, or let the backup alert
-tolerate the expected run time. The check reads only what the commands recorded and cannot see
-the independent copy, so keep downloading and verifying copied sets as described above.
+previous backup started until the next one is recorded. In that window the newest recovery point
+may be older than the 24-hour target. The start-based age is a safe upper bound on how old it is,
+not its exact age: the snapshot is taken just after the start, so it is never older than the age
+says, and can be slightly newer. To keep the check `up`, start backups more often than every 24
+hours, for example every 12 hours, or let the backup alert tolerate the expected run time. The
+check reads only what the commands recorded and cannot see the independent copy, so keep
+downloading and verifying copied sets as described above.
 
 The owner job view at `/owner/jobs` shows the same states in plain language. It says when the
 last backup started and when the last drill finished, the times their ages run from,

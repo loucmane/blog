@@ -2,7 +2,7 @@
 
 **Status:** Procedure; the managed host, DNS, proxy and scheduler are not provisioned yet
 
-**Updated:** 2026-11-27
+**Updated:** 2026-12-01
 
 This is for the maintainer who deploys a reviewed commit; the magazine owner runs none of these commands. It follows the [target platform's deployment sequence](../target-platform.md#deployment-sequence). Each step gives its commands and the result that lets you continue. Stop at the first failure.
 
@@ -115,7 +115,9 @@ corepack pnpm --filter web backup:create --directory /absolute/private/backup-st
 corepack pnpm --filter web backup:verify --directory '/absolute/private/backup-staging/backup-<id>'
 ```
 
-**Pass:** `backup:create` prints `"status":"created"` and a `name`. `backup:verify` prints `"status":"verified"` for the same `name`. Its `snapshotAt` is after the last owner edit you intend to keep. Copy the whole set to independent storage, then download and verify the copy as that runbook describes. Record the set name and `snapshotAt`.
+**Pass:** both commands exit `0`. `backup:create` prints `"status":"created"` and a `name`. `backup:verify` prints `"status":"verified"` for the same `name`. Its `snapshotAt` is after the last owner edit you intend to keep. Copy the whole set to independent storage, then download and verify the copy as that runbook describes. Record the set name and `snapshotAt`.
+
+**Before 0011 is first applied.** From the release that records backup runs (blog-0046.3), `backup:create` records each run in the `operation_runs` table, which migration 0011 creates. While the dry run above lists `0011_operation_runs` as pending, that table does not exist yet. The backup then keeps a valid set, but exits `3` with a warning that starts `Backup created and kept, but its run was not recorded in the application database (operation_failed).` That exit `3` passes here only while 0011 is pending, only with that warning and its `operation_failed`, and only when `backup:verify` of the same set exits `0`. Record the set name and `snapshotAt` as above, and that recording failed with `operation_failed` while 0011 was pending. That code also covers other recording failures, so the record states what was observed, not a cause; the verified set is what lets the deployment continue. After the apply, the health check reports the backup as `never_run` until the next backup records its run. Any other exit `3`, and every exit `1`, stops the deployment.
 
 Before a migration whose down file loses data (see its row), also run the [restore drill](../backup-restore.md#repeatable-local-drill) and keep its JSON evidence with the release.
 
