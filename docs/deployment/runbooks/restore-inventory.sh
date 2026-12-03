@@ -19,21 +19,23 @@
 # share a file, and a run's verdict comes from its own files only. The run prints its directory,
 # then its report.txt. The report's last line is the verdict:
 #
-#   STOP: a table is missing on one side; no recorded evidence proves its rows
+#   STOP, keep both databases closed: a table is missing on one side; no recorded evidence proves its rows
 #   RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh
-#   STOP: a database's rows contradict an erasure that its history records
+#   STOP, keep both databases closed: a database's rows contradict an erasure that its history records
 #   Inventory complete. Rows to account for: <n>
 #
-# Without one of those lines the inventory did not complete, and no file it left is a result.
+# Without one of those lines the inventory did not complete, and no file it left is a result. A STOP
+# line names its class. Both of the inventory's stops are source-side: the frozen source may itself
+# be unsafe to serve, so neither database opens (migration-rollback.md, step 8).
 #
 # From the same snapshot it also records, for restore-reconcile.sh, the facts that the plan checks
 # for each record of the subscriber tables and each confirmation email of the outbox: its
 # subscriber, its status, type or purpose, the consent it names, whether it is erased, withdrawn or
-# consumed, the place of an event in its subscriber's history, fingerprints of the columns that
-# the application never changes, and a fingerprint of each time that the application sets, so that
-# a change can be matched to the event that made it. It records the columns of those five tables
-# too. A fingerprint is a SHA-256, like the content lines: no address or token is written or
-# printed.
+# consumed, whether a token was used between its issue and its expiry, the place of an event in its
+# subscriber's history, fingerprints of the columns that the application never changes, and a
+# fingerprint of each time that the application sets, so that a change can be matched to the event
+# that made it. It records the columns of those five tables too. A fingerprint is a SHA-256, like
+# the content lines: no address or token is written or printed.
 #
 # An erasure that a database's history records means that the subscriber's data is gone there. So
 # on each side, every subscriber with an "erased" event must have no address, no confirmation time
@@ -75,8 +77,15 @@ echo "Run directory: $directory"
 #                         event's place in its subscriber's history on this side, ordered by
 #                         created_at, then by ID
 #   subscription_tokens   subscriber key, purpose, "unused" or "consumed", SHA-256 of the row without
-#                         consumed_at, the time consumed_at, consent key or "-"
+#                         consumed_at, the time consumed_at, consent key or "-", and "valid" when it
+#                         was used no earlier than its created_at and before its expires_at,
+#                         "invalid" when it was used otherwise, or "-" when it is unused
 #   outbox_events         type, subscriber key, consent key or "-"; confirmation emails only
+#
+# A known limitation of the place (blog-pm6k): a request reads the clock before it takes its
+# subscriber's lock, so a request that waited for another change of that subscriber carries an
+# earlier time than the change. Its place then comes first. The plan replays the events in this
+# order, so it stops on such a history with a named reason; it never plans one in the wrong order.
 inventory() {
   psql --dbname="service=$1" --no-psqlrc --variable=ON_ERROR_STOP=1 --quiet --tuples-only \
     --no-align --file=- <<'SQL'
@@ -161,6 +170,10 @@ SELECT v.facts
                   json_build_array(t.consumed_at)::text, 'UTF8')), 'hex') END
              || chr(9) || CASE WHEN t.consent_id IS NULL THEN '-'
                                ELSE json_build_array(t.consent_id)::text END
+             || chr(9) || CASE WHEN t.consumed_at IS NULL THEN '-'
+                               WHEN t.created_at <= t.consumed_at AND t.consumed_at < t.expires_at
+                                 THEN 'valid'
+                               ELSE 'invalid' END
         FROM public.subscription_tokens AS t$facts$),
     ('outbox_events', $facts$
       SELECT 'fact|outbox_events|' || json_build_array(t.id)::text || chr(9) || t.type || chr(9)
@@ -269,13 +282,18 @@ contradicted_erasures restored.inventory > erasure-contradicted-in-restored
 # a contradicted erasure. Otherwise a contradicted erasure stops here, so that the inventory never
 # reports completion while an erased address survives. Every other row that only the frozen source
 # has is for the owner to account for.
+#
+# Both stops are source-side. A missing table stops before restore-reconcile.sh can check the frozen
+# source's privacy records, and when the frozen source lost the table, it lost what the table held.
+# A contradicted erasure with no subscriber record that differs is on both sides, the frozen source
+# included. So neither database may open until the stop is resolved by hand.
 if [ -s missing-in-restored.tables ] || [ -s missing-in-source.tables ]; then
-  verdict='STOP: a table is missing on one side; no recorded evidence proves its rows'
+  verdict='STOP, keep both databases closed: a table is missing on one side; no recorded evidence proves its rows'
 elif [ -s subscribers-only-in-source.rows ] || [ -s subscribers-only-in-restored.rows ] ||
   [ -s changed.rows ] || [ -s erased-only-in-source ] || [ -s erased-only-in-restored ]; then
   verdict='RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh'
 elif [ -s erasure-contradicted-in-source ] || [ -s erasure-contradicted-in-restored ]; then
-  verdict="STOP: a database's rows contradict an erasure that its history records"
+  verdict="STOP, keep both databases closed: a database's rows contradict an erasure that its history records"
 else
   verdict="Inventory complete. Rows to account for: $(($(wc -l < only-in-source.rows)))"
 fi

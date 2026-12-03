@@ -30,9 +30,14 @@
 #                        last line is the verdict:
 #
 #   Plan ready. Rows to apply: <k>; rows left for the owner: <m>
-#   STOP: <reasons>
+#   STOP, keep both databases closed: <reasons>
+#   STOP, the frozen source may reopen: <reasons>
 #
-# Without one of those lines the plan did not complete, and no file it left is a result. It prints
+# Without one of those lines the plan did not complete, and no file it left is a result. A STOP
+# line names its class. "keep both databases closed" is a source-side stop: its reasons show, or
+# cannot rule out, that the frozen source's own privacy records are unsafe, so the frozen source
+# must not reopen either. Only reason 4 below says nothing against the frozen source: the plan
+# reaches it only after its replay has explained every subscriber record that differs. It prints
 # keys and counts only, never an address or a token. A token row's key is the SHA-256 that the
 # database keeps in place of the token, which no link can use.
 #
@@ -45,14 +50,22 @@
 #                           unsubscribed one with an address; it makes an unsubscribed one pending
 #                           and clears its confirmed_at and unsubscribed_at. It opens the consent it
 #                           names, a new one of the same subscriber.
-#   confirmed               needs a pending subscriber and names one of its consents. It sets
+#   confirmed               needs a pending subscriber and names one of its consents, and the
+#                           confirmation token that the application used for it. It sets
 #                           confirmed_at and uses every unused confirmation token.
-#   unsubscribed            needs a pending or confirmed subscriber. It sets unsubscribed_at,
-#                           withdraws every open consent and uses every unused token.
+#   unsubscribed            needs a pending or confirmed subscriber, and the unsubscribe token that
+#                           the application used for it. It sets unsubscribed_at, withdraws every
+#                           open consent and uses every unused token.
 #   exported                needs an address, and changes nothing.
 #   erased                  needs an address. It clears the address and confirmed_at, makes the
 #                           subscriber unsubscribed, sets unsubscribed_at when it has none,
 #                           withdraws every open consent and deletes every token.
+# The token that a confirmation or an unsubscribe used must be in the frozen source: of its purpose,
+# for the event's consent (an unsubscribe token names none), unused before the event, and used at
+# the event's time, no earlier than it was issued and before it expired. A later erasure deletes
+# every token, so a missing one passes only when the replay of its subscriber ends erased, as it
+# then does whatever the event did.
+#
 # Every transition also sets updated_at. The replayed row, consents and tokens must be the frozen
 # source's, and the columns that the application never changes must not change. So a subscriber
 # without new events is the same on both sides. The one exception is a token that only the frozen
@@ -102,7 +115,7 @@ for side in source restored; do
     BEGIN {
       split(tables, list, "|"); for (n in list) subscriber[list[n]] = 1
       fields["subscribers"] = 9; fields["subscriber_consents"] = 6
-      fields["subscription_events"] = 6; fields["subscription_tokens"] = 7
+      fields["subscription_events"] = 6; fields["subscription_tokens"] = 8
       fields["outbox_events"] = 4
     }
     /^content\|/ { contents++ }
@@ -134,17 +147,23 @@ reason() {
 }
 
 # Writes summary.txt from the stop lines of file $1, "<reason number>\t<text>", prints it and ends
-# the run. No plan.sql is written.
+# the run. No plan.sql is written. The verdict names its class. Every reason but 4 is source-side:
+# 1 and 6 show that the frozen source lacks privacy records or contradicts an erasure; 2 and 3 show
+# a privacy record that one side holds against the application's rules, and nothing tells which
+# side; 5 stops before the replay, and 7 skips the replay of its subscribers, so neither can clear
+# the frozen source. Reason 4 comes only after the replay has explained every difference.
 stopped() {
   reasons=''
+  class='the frozen source may reopen'
   for number in 1 2 3 4 5 6 7; do
     if awk -F'\t' -v number="$number" '$1 == number { found = 1 } END { exit !found }' "$1"; then
       reasons="${reasons:+$reasons; }$(reason "$number")"
+      [ "$number" = 4 ] || class='keep both databases closed'
     fi
   done
   {
     awk -F'\t' '{ print "stop: " $2 }' "$1" | LC_ALL=C sort -u
-    echo "STOP: $reasons"
+    echo "STOP, $class: $reasons"
   } > summary.partial
   mv summary.partial summary.txt
   cat summary.txt
@@ -193,7 +212,10 @@ records "$inventory/restored.inventory" > restored.records
 # Decides each difference. Prints "plan\t<phase>\t<action>\t<table>\t<key>" for each row to carry,
 # and "stop\t<reason number>\t<table>\t<key>\t<why>" for each it cannot carry. The phase orders the
 # statements: subscribers are updated before new ones are inserted, so that an address that the
-# frozen source erased is free again, and a row is inserted after the rows it references.
+# frozen source erased is free again, and a row is inserted after the rows it references. It also
+# prints "read\t<table>\t<key>\t<subscriber>\t<fingerprint>" for each row that the replay read in
+# the restored copy for a subscriber whose records the plan changes: its row ("-" when the restored
+# copy lacks it) and each of its consents, events and tokens there. The apply checks them all.
 #
 # The facts after the fingerprint, as restore-inventory.sh records them. A time is the SHA-256 of
 # [time], equal for equal times in any table, or "-" for none:
@@ -205,7 +227,8 @@ records "$inventory/restored.inventory" > restored.records
 #   subscription_events  a subscriber, b type, c consent or "-", d created_at, e place in the
 #                        history of its subscriber on that side
 #   subscription_tokens  a subscriber, b purpose, c unused|consumed, d hash without consumed_at,
-#                        e consumed_at, f consent or "-"
+#                        e consumed_at, f consent or "-", g valid|invalid|- (used between its issue
+#                        and its expiry, used otherwise, unused)
 #   outbox_events        a type, b subscriber, c consent or "-"
 #
 # The replayed state of the subscriber in hand: exists, status, address ("address" or "erased"),
@@ -215,10 +238,15 @@ records "$inventory/restored.inventory" > restored.records
 # of its consents: consent_held, consent_subscriber, withdrawn and withdrew (set by a new event),
 # granted, and the steps open_from and open_until between which it is open. For each of its tokens:
 # token_held, token_used, token_touched and token_gone (an erasure deleted it). Step p is the state
-# after p new events.
+# after p new events. unauthorized counts its confirmations and unsubscribes whose token the frozen
+# source lacks, each in unauthorized_event and unauthorized_why.
 awk -F'\t' -v OFS='\t' '
   function say(number, name, row, why) { print "stop", number, name, row, why }
-  function plan(phase, action, name, row) { print "plan", phase, action, name, row }
+  # A row to carry, of subscriber s ("" for an outbox row, which the replay does not read).
+  function plan(phase, action, name, row, s) {
+    print "plan", phase, action, name, row
+    if (s != "") planned_subject[s] = 1
+  }
   function has(side, name, row) { return (side, name, row) in held }
   # Whether the consent `row` belongs to subscriber s in the replayed state.
   function consent_of(s, row) { return consent_held[row] && consent_subscriber[row] == s }
@@ -243,6 +271,28 @@ awk -F'\t' -v OFS='\t' '
         token_touched[row] = 1
       }
     }
+  }
+  # Whether the frozen source holds the token that the application used for the new event at time
+  # `at` of subscriber s: a token of `purpose` for the consent `consent` ("-" for none), unused
+  # before the event, and used at the time of the event, no earlier than it was issued and before it
+  # expired. Unused before the event: the replay holds it unused, or only the frozen source holds
+  # it, and issued() then checks the point of the history where the application issued it.
+  function authorized(s, purpose, consent, at,   n, row) {
+    for (n = members["subscription_tokens", s]; n > 0; n--) {
+      row = member["subscription_tokens", s, n]
+      if (has("F", "subscription_tokens", row) && b["F", "subscription_tokens", row] == purpose &&
+          f["F", "subscription_tokens", row] == consent && e["F", "subscription_tokens", row] == at &&
+          g["F", "subscription_tokens", row] == "valid" &&
+          (!token_held[row] || (!token_gone[row] && token_used[row] == "-")))
+        return 1
+    }
+    return 0
+  }
+  # Records the new event `ev` as one whose token the frozen source lacks. The replay ends with the
+  # check: only a later erasure, which deletes every token, explains that.
+  function unauthorized_by(ev, why) {
+    unauthorized_event[++unauthorized] = ev
+    unauthorized_why[unauthorized] = why
   }
   # Applies the new event `ev`, the p-th of subscriber s, to the replayed state as the application
   # applies it, or returns why the application never records that event in that state.
@@ -288,6 +338,8 @@ awk -F'\t' -v OFS='\t' '
     if (type == "confirmed") {
       if (status != "pending") return "this confirmation names a subscriber that is not pending"
       if (!consent_of(s, consent)) return "this confirmation names no consent of its subscriber"
+      if (!authorized(s, "confirm", consent, at))
+        unauthorized_by(ev, "the frozen source holds no confirmation token of its consent that this confirmation used")
       status = "confirmed"
       confirmed = updated = at
       set_status = set_confirmed = set_updated = 1
@@ -297,6 +349,8 @@ awk -F'\t' -v OFS='\t' '
     if (consent != "-") return "this event names a consent, which the application records only for a request or a confirmation"
     if (type == "unsubscribed") {
       if (status == "unsubscribed") return "this unsubscribe names a subscriber that is already unsubscribed"
+      if (!authorized(s, "unsubscribe", "-", at))
+        unauthorized_by(ev, "the frozen source holds no unsubscribe token that this unsubscribe used")
       status = "unsubscribed"
       unsubscribed = updated = at
       set_status = set_unsubscribed = set_updated = 1
@@ -410,7 +464,7 @@ awk -F'\t' -v OFS='\t' '
     confirmed = e["R", "subscribers", s]
     unsubscribed = f["R", "subscribers", s]
     updated = g["R", "subscribers", s]
-    made = set_status = set_confirmed = set_unsubscribed = set_updated = 0
+    made = set_status = set_confirmed = set_unsubscribed = set_updated = unauthorized = 0
     for (n = members["subscriber_consents", s]; n > 0; n--) {
       row = member["subscriber_consents", s, n]
       consent_held[row] = has("R", "subscriber_consents", row)
@@ -439,6 +493,11 @@ awk -F'\t' -v OFS='\t' '
       step_status[p] = status
       step_address[p] = address
     }
+    # The application records a confirmation or an unsubscribe only with its token. A later erasure
+    # deletes every token, and then the subscriber ends erased whatever the event did: only then
+    # may the token be missing. So a confirmation without its token never puts a reader on the list.
+    if (address != "erased")
+      for (n = 1; n <= unauthorized; n++) say(2, "subscription_events", unauthorized_event[n], unauthorized_why[n])
 
     # The row.
     inF = has("F", "subscribers", s)
@@ -480,7 +539,7 @@ awk -F'\t' -v OFS='\t' '
     else if (unsubscribed != f["F", "subscribers", s]) why = unexplained("unsubscribed_at", set_unsubscribed)
     else if (updated != g["F", "subscribers", s]) why = unexplained("updated_at", set_updated)
     if (why != "") say(number, "subscribers", s, why)
-    else if (exists && !same) plan(inR ? 1 : 2, inR ? "update" : "insert", "subscribers", s)
+    else if (exists && !same) plan(inR ? 1 : 2, inR ? "update" : "insert", "subscribers", s, s)
 
     # The consents. One that the restored copy holds keeps every column but withdrawn_at, and a
     # withdrawn one never changes again.
@@ -513,7 +572,7 @@ awk -F'\t' -v OFS='\t' '
       }
       if (why != "") say(number, "subscriber_consents", row, why)
       else if (!same) {
-        plan(inR ? 3 : 4, inR ? "update" : "insert", "subscriber_consents", row)
+        plan(inR ? 3 : 4, inR ? "update" : "insert", "subscriber_consents", row, s)
         if (!inR) inserted_consent[row] = 1
       }
     }
@@ -529,7 +588,7 @@ awk -F'\t' -v OFS='\t' '
       why = ""
       if (!inF) {
         if (token_gone[row]) {
-          plan(6, "delete", "subscription_tokens", row)
+          plan(6, "delete", "subscription_tokens", row, s)
           continue
         }
         number = 1
@@ -550,7 +609,7 @@ awk -F'\t' -v OFS='\t' '
         }
       } else why = issued(s, row, events)
       if (why != "") say(number, "subscription_tokens", row, why)
-      else if (!same) plan(inR ? 7 : 8, inR ? "update" : "insert", "subscription_tokens", row)
+      else if (!same) plan(inR ? 7 : 8, inR ? "update" : "insert", "subscription_tokens", row, s)
     }
   }
   FILENAME == ARGV[1] || FILENAME == ARGV[2] {
@@ -571,7 +630,8 @@ awk -F'\t' -v OFS='\t' '
   { space = index($0, " "); owner[substr($0, 1, space - 1), substr($0, space + 1)] = 1 }
   END {
     # Whose each record is, every erasure in the history of each side, and the new events of each
-    # subscriber. A consent or token that names another subscriber on each side stops.
+    # subscriber. A consent or token that names another subscriber on each side stops. Each row of
+    # the restored copy is also listed under its subscriber there, in r_member.
     for (joined in rows) {
       split(joined, parts, SUBSEP)
       name = parts[1]
@@ -580,12 +640,16 @@ awk -F'\t' -v OFS='\t' '
       inR = has("R", name, row)
       if (name == "subscribers") {
         subject[row] = 1
+        if (inR) r_member[row, ++r_members[row]] = joined
         continue
       }
       if (name != "subscriber_consents" && name != "subscription_events" && name != "subscription_tokens")
         continue
       if (inF) subject[a["F", name, row]] = 1
-      if (inR) subject[a["R", name, row]] = 1
+      if (inR) {
+        subject[a["R", name, row]] = 1
+        r_member[a["R", name, row], ++r_members[a["R", name, row]]] = joined
+      }
       s = inF ? a["F", name, row] : a["R", name, row]
       if (name == "subscription_events") {
         if (inF && b["F", name, row] == "erased") erased["F", a["F", name, row]] = 1
@@ -595,7 +659,7 @@ awk -F'\t' -v OFS='\t' '
         else if (inR) say(2, name, row, "this event differs between the two sides")
         else {
           new_event[s, ++new_events[s]] = row
-          plan(5, "insert", name, row)
+          plan(5, "insert", name, row, s)
         }
       } else if (inF && inR && a["F", name, row] != a["R", name, row])
         say(2, name, row, (name == "subscriber_consents" ? "this consent" : "this token") " names another subscriber on each side")
@@ -613,7 +677,17 @@ awk -F'\t' -v OFS='\t' '
       if (parts[1] == "outbox_events" && has("F", "outbox_events", row) &&
           a["F", "outbox_events", row] == "email.subscription-confirm" &&
           (c["F", "outbox_events", row] in inserted_consent))
-        plan(9, "insert", "outbox_events", row)
+        plan(9, "insert", "outbox_events", row, "")
+    }
+    # What the replay read in the restored copy for each subscriber whose records the plan changes:
+    # its row, or "-" when the restored copy has none, and each of its consents, events and tokens
+    # there, with the fingerprints that the inventory read. The plan holds only for these rows.
+    for (s in planned_subject) {
+      print "read", "subscribers", s, s, (has("R", "subscribers", s) ? hash["R", "subscribers", s] : "-")
+      for (n = r_members[s]; n > 0; n--) {
+        split(r_member[s, n], parts, SUBSEP)
+        if (parts[1] != "subscribers") print "read", parts[1], parts[2], s, hash["R", parts[1], parts[2]]
+      }
     }
   }' source.records restored.records "$inventory/only-in-source.rows" > decisions
 
@@ -625,6 +699,9 @@ awk -F'\t' -v OFS='\t' '$1 == "plan" { print $2, $3, $4, $5 }' decisions | LC_AL
 if [ ! -s planned ]; then
   refuse 'the inventory lists no subscriber record to plan'
 fi
+# What the replay read in the restored copy for the subscribers whose records the plan changes,
+# "<table>\t<key>\t<subscriber>\t<fingerprint>", which the apply checks under its lock.
+awk -F'\t' -v OFS='\t' '$1 == "read" { print $2, $3, $4, $5 }' decisions | LC_ALL=C sort -u > reads
 
 # After the apply the subscriber tables match, and the inventory lists only what the owner accounts
 # for: every other row that only the frozen source has.
@@ -772,6 +849,19 @@ if [ -s stops ]; then
   stopped stops
 fi
 
+# The rows that the replay read, as SQL values for the apply's check: each with its table, key
+# column, key, subscriber and the fingerprint that the inventory read, NULL when the restored copy
+# lacked the row. Keys and fingerprints are SQL literals, their single quotes doubled.
+awk -F'\t' -v q="'" '
+  function quoted(text) { gsub(q, q q, text); return q text q }
+  {
+    column = $1 == "subscription_tokens" ? "token_hash" : "id"
+    fingerprint = $4 == "-" ? "NULL" : quoted($4)
+    values = values separator "  (" NR ", " quoted($1) ", " quoted(column) ", " quoted($2) ", " quoted($3) ", " fingerprint ")"
+    separator = ",\n"
+  }
+  END { print values ";" }' reads > reads.values
+
 # The plan never prints a row. Its checks fail with fixed messages, and terse errors leave out a
 # failing row's details, which can hold an address.
 identity=$(sed -n 's/^database|//p' "$inventory/restored.inventory" | sed "s/'/''/g")
@@ -787,104 +877,42 @@ SQL
 -- directory. Apply it while the restored copy is closed to the public, with the psql
 -- --single-transaction command of migration-rollback.md, step 8. Outside a transaction block the
 -- SAVEPOINT fails, and nothing runs.
+--
+-- Each statement of the plan sees every change committed before it starts. The checks read the
+-- rows after the lock below, and a default isolation level that the database sets could otherwise
+-- give them a snapshot from before the lock. So this is the transaction's first statement.
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SAVEPOINT restore_reconcile;
--- Before it loads any row, the plan makes sure that the server would log none. Statement logging
--- writes each statement's parameters, and the rows travel as parameters; auto_explain, pgaudit and
--- the debug_print settings write statements or plans. It reads the settings that apply to this
--- session, and changes nothing. A setting that this role cannot read counts as logging, except the
--- preload lists, which only a privileged role can read: a module that they load also defines its
--- own settings, which every role can read. Otherwise it stops with a fixed message that names the
--- settings, never their values.
-DO $restore_reconcile_log$
-DECLARE
-  logging text;
-BEGIN
-  WITH setting (name, value) AS (
-    SELECT s.name, s.setting FROM pg_settings AS s
-  ), statements (name) AS (
-    -- pg_settings gives each value as text in its base unit, a rate of zero as 0.
-    SELECT r.name
-      FROM (VALUES ('log_statement', ARRAY['none', 'ddl']),
-                   ('log_min_duration_statement', ARRAY['-1']),
-                   ('log_transaction_sample_rate', ARRAY['0'])) AS r (name, quiet)
-     WHERE NOT EXISTS (SELECT 1 FROM setting AS s WHERE s.name = r.name AND s.value = ANY (r.quiet))
-    UNION ALL
-    SELECT 'log_min_duration_sample'
-     WHERE NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_min_duration_sample' AND value = '-1')
-       AND NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_statement_sample_rate' AND value = '0')
-  ), flagged (name) AS (
-    SELECT name FROM statements
-    UNION ALL
-    -- Parameters reach the log only through statement logging: this adds to the names above.
-    SELECT 'log_parameter_max_length'
-     WHERE EXISTS (SELECT 1 FROM statements)
-       AND NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_parameter_max_length' AND value = '0')
-    UNION ALL
-    SELECT r.name
-      FROM (VALUES ('debug_print_parse'), ('debug_print_rewritten'), ('debug_print_plan')) AS r (name)
-     WHERE NOT EXISTS (SELECT 1 FROM setting AS s WHERE s.name = r.name AND s.value = 'off')
-    UNION ALL
-    SELECT m.name
-      FROM (VALUES ('auto_explain'), ('pgaudit')) AS m (name)
-     WHERE EXISTS (SELECT 1
-                     FROM setting AS s
-                    WHERE s.name LIKE m.name || '.%'
-                       OR (s.name IN ('shared_preload_libraries', 'session_preload_libraries',
-                                      'local_preload_libraries')
-                           AND position(m.name IN s.value) > 0))
-  )
-  SELECT string_agg(name, ', ' ORDER BY name) INTO logging FROM flagged;
-  IF logging IS NOT NULL THEN
-    RAISE EXCEPTION 'restore-reconcile: the restored copy would log the rows of the plan (%); turn that logging off and apply the plan again', logging;
-  END IF;
-END
-$restore_reconcile_log$;
--- Until the transaction ends, no other session can change the subscriber tables or the outbox, so
--- the rows that the checks read are the rows that the statements change. The lock comes before any
--- statement reads a row, so that at any isolation level the checks see every change committed
--- before it. It waits a minute at most for a session that is writing to these tables.
-SET LOCAL lock_timeout = '1min';
-LOCK TABLE public.subscribers, public.subscriber_consents, public.subscription_events,
-  public.subscription_tokens, public.outbox_events IN SHARE ROW EXCLUSIVE MODE;
 SET LOCAL TimeZone = 'UTC';
 SET LOCAL DateStyle = 'ISO, YMD';
--- The rows travel only as bind parameters, and an error report then leaves them out.
-SET LOCAL log_parameter_max_length_on_error = 0;
-CREATE TEMP TABLE restore_reconcile_rows (
-  ordinal integer PRIMARY KEY,
-  table_name text NOT NULL,
-  key_column text NOT NULL,
-  row_key text NOT NULL,
-  planned_action text NOT NULL,
-  before_fingerprint text,
-  after_fingerprint text,
-  content text,
-  UNIQUE (table_name, row_key)
-) ON COMMIT DROP;
-INSERT INTO restore_reconcile_rows VALUES
-SQL
-  cat expectations.values
-  cat contents.sql
-  cat <<'SQL'
+-- The plan's checks. Each first makes sure that the plan runs on the database that the inventory
+-- read as the restored copy: its name, OID and server start time.
 -- Before the apply, each planned row must hold the fingerprint that the inventory read on the
 -- restored copy, or be absent when the plan inserts it, and each row that the plan writes must be
 -- the frozen source's row as the plan read it. After the plan, no address may be held by two
 -- subscribers, and each row that it inserts must name a subscriber, and a consent of that same
 -- subscriber, that the restored copy then holds: so no statement fails on a constraint, whose error
--- could show a row, and no event or token names the consent of another subscriber.
+-- could show a row, and no event or token names the consent of another subscriber. Last, for each
+-- subscriber whose records the plan changes, every row that the replay read in the restored copy,
+-- unchanged ones included, must hold the fingerprint that the inventory read, and the subscriber
+-- may have no other row there: the plan holds only for the state that it replayed.
 -- After the apply, each planned row must hold the frozen source's fingerprint, or be absent when
--- the plan deletes it. Both checks also make sure that the plan runs on the database that the
--- inventory read as the restored copy. A failed check names a table and a key at most.
+-- the plan deletes it. A failed check names a table and a key at most.
 CREATE FUNCTION pg_temp.restore_reconcile_check(phase text, expected_identity text) RETURNS bigint
 LANGUAGE plpgsql AS $restore_reconcile$
 DECLARE
   planned record;
+  seen record;
   actual text;
+  changed text;
 BEGIN
   IF (SELECT d.datname || '|' || d.oid || '|' || pg_postmaster_start_time()
         FROM pg_database AS d
        WHERE d.datname = current_database()) IS DISTINCT FROM expected_identity THEN
     RAISE EXCEPTION 'restore-reconcile: this plan applies only to the restored copy that the inventory read';
+  END IF;
+  IF phase = 'target' THEN
+    RETURN 0;
   END IF;
   FOR planned IN SELECT * FROM pg_temp.restore_reconcile_rows ORDER BY ordinal LOOP
     EXECUTE format('SELECT encode(sha256(convert_to(to_jsonb(t)::text, %L)), %L) FROM public.%I AS t WHERE t.%I = $1',
@@ -958,11 +986,139 @@ BEGIN
                                              AND h.subscriber_id = (w.fields ->> 'subscriber_id')))) THEN
       RAISE EXCEPTION 'restore-reconcile: a row that the plan inserts names a subscriber, or a consent of its subscriber, that the restored copy would lack';
     END IF;
+    -- The replay's whole read set: every row that it read for a subscriber whose records the plan
+    -- changes, unchanged ones included, and no row of that subscriber that it did not read, such
+    -- as a consent or an event added after the plan.
+    FOR seen IN SELECT * FROM pg_temp.restore_reconcile_reads ORDER BY ordinal LOOP
+      EXECUTE format('SELECT encode(sha256(convert_to(to_jsonb(t)::text, %L)), %L) FROM public.%I AS t WHERE t.%I = $1',
+                     'UTF8', 'hex', seen.table_name, seen.key_column)
+        INTO actual
+        USING seen.row_key::json ->> 0;
+      IF actual IS DISTINCT FROM seen.fingerprint THEN
+        RAISE EXCEPTION 'restore-reconcile: the rows of subscribers % changed after the plan read them',
+          seen.subscriber_key;
+      END IF;
+    END LOOP;
+    SELECT s.subscriber_key INTO changed
+      FROM (SELECT 'subscriber_consents' AS table_name, c.id, c.subscriber_id
+              FROM public.subscriber_consents AS c
+            UNION ALL
+            SELECT 'subscription_events', e.id, e.subscriber_id
+              FROM public.subscription_events AS e
+            UNION ALL
+            SELECT 'subscription_tokens', t.token_hash, t.subscriber_id
+              FROM public.subscription_tokens AS t) AS held
+      JOIN pg_temp.restore_reconcile_reads AS s
+        ON s.table_name = 'subscribers' AND (s.row_key::json ->> 0) = held.subscriber_id
+     WHERE NOT EXISTS (SELECT 1
+                         FROM pg_temp.restore_reconcile_reads AS r
+                        WHERE r.table_name = held.table_name AND (r.row_key::json ->> 0) = held.id)
+     ORDER BY s.ordinal
+     LIMIT 1;
+    IF changed IS NOT NULL THEN
+      RAISE EXCEPTION 'restore-reconcile: the rows of subscribers % changed after the plan read them',
+        changed;
+    END IF;
   END IF;
   RETURN (SELECT count(*) FROM pg_temp.restore_reconcile_rows);
 END
 $restore_reconcile$;
+-- Before it sends anything else, the plan makes sure that it runs on the restored copy that the
+-- inventory read. A plan pointed at another database stops here, and that database receives no row.
 SQL
+  echo "SELECT pg_temp.restore_reconcile_check('target', '$identity') AS restore_reconcile_target \\gset"
+  cat <<'SQL'
+-- Before it loads any row, the plan makes sure that the server would log none. Statement logging
+-- writes each statement's parameters, and the rows travel as parameters; auto_explain, pgaudit and
+-- the debug_print settings write statements or plans. It reads the settings that apply to this
+-- session, and changes nothing. A setting that this role cannot read counts as logging, except the
+-- preload lists, which only a privileged role can read: a module that they load also defines its
+-- own settings, which every role can read. Otherwise it stops with a fixed message that names the
+-- settings, never their values.
+DO $restore_reconcile_log$
+DECLARE
+  logging text;
+BEGIN
+  WITH setting (name, value) AS (
+    SELECT s.name, s.setting FROM pg_settings AS s
+  ), statements (name) AS (
+    -- pg_settings gives each value as text in its base unit, a rate of zero as 0.
+    SELECT r.name
+      FROM (VALUES ('log_statement', ARRAY['none', 'ddl']),
+                   ('log_min_duration_statement', ARRAY['-1']),
+                   ('log_transaction_sample_rate', ARRAY['0'])) AS r (name, quiet)
+     WHERE NOT EXISTS (SELECT 1 FROM setting AS s WHERE s.name = r.name AND s.value = ANY (r.quiet))
+    UNION ALL
+    SELECT 'log_min_duration_sample'
+     WHERE NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_min_duration_sample' AND value = '-1')
+       AND NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_statement_sample_rate' AND value = '0')
+  ), flagged (name) AS (
+    SELECT name FROM statements
+    UNION ALL
+    -- Parameters reach the log only through statement logging: this adds to the names above.
+    SELECT 'log_parameter_max_length'
+     WHERE EXISTS (SELECT 1 FROM statements)
+       AND NOT EXISTS (SELECT 1 FROM setting WHERE name = 'log_parameter_max_length' AND value = '0')
+    UNION ALL
+    SELECT r.name
+      FROM (VALUES ('debug_print_parse'), ('debug_print_rewritten'), ('debug_print_plan')) AS r (name)
+     WHERE NOT EXISTS (SELECT 1 FROM setting AS s WHERE s.name = r.name AND s.value = 'off')
+    UNION ALL
+    SELECT m.name
+      FROM (VALUES ('auto_explain'), ('pgaudit')) AS m (name)
+     WHERE EXISTS (SELECT 1
+                     FROM setting AS s
+                    WHERE s.name LIKE m.name || '.%'
+                       OR (s.name IN ('shared_preload_libraries', 'session_preload_libraries',
+                                      'local_preload_libraries')
+                           AND position(m.name IN s.value) > 0))
+  )
+  SELECT string_agg(name, ', ' ORDER BY name) INTO logging FROM flagged;
+  IF logging IS NOT NULL THEN
+    RAISE EXCEPTION 'restore-reconcile: the restored copy would log the rows of the plan (%); turn that logging off and apply the plan again', logging;
+  END IF;
+END
+$restore_reconcile_log$;
+-- Until the transaction ends, no other session can change the subscriber tables or the outbox, so
+-- the rows that the checks read are the rows that the statements change. Every check reads the rows
+-- after the lock, each in a statement of its own, so it sees every change committed before the
+-- lock. It waits a minute at most for a session that is writing to these tables.
+SET LOCAL lock_timeout = '1min';
+LOCK TABLE public.subscribers, public.subscriber_consents, public.subscription_events,
+  public.subscription_tokens, public.outbox_events IN SHARE ROW EXCLUSIVE MODE;
+-- The rows travel only as bind parameters, and an error report then leaves them out.
+SET LOCAL log_parameter_max_length_on_error = 0;
+CREATE TEMP TABLE restore_reconcile_rows (
+  ordinal integer PRIMARY KEY,
+  table_name text NOT NULL,
+  key_column text NOT NULL,
+  row_key text NOT NULL,
+  planned_action text NOT NULL,
+  before_fingerprint text,
+  after_fingerprint text,
+  content text,
+  UNIQUE (table_name, row_key)
+) ON COMMIT DROP;
+INSERT INTO restore_reconcile_rows VALUES
+SQL
+  cat expectations.values
+  cat <<'SQL'
+-- What the replay read in the restored copy for each subscriber whose records the plan changes: its
+-- row, and each of its consents, events and tokens there, with the fingerprints that the inventory
+-- read, NULL for a row that the restored copy lacked.
+CREATE TEMP TABLE restore_reconcile_reads (
+  ordinal integer PRIMARY KEY,
+  table_name text NOT NULL,
+  key_column text NOT NULL,
+  row_key text NOT NULL,
+  subscriber_key text NOT NULL,
+  fingerprint text,
+  UNIQUE (table_name, row_key)
+) ON COMMIT DROP;
+INSERT INTO restore_reconcile_reads VALUES
+SQL
+  cat reads.values
+  cat contents.sql
   echo "SELECT pg_temp.restore_reconcile_check('before', '$identity') AS restore_reconcile_before \\gset"
   cat statements.sql
   echo "SELECT format('Plan applied: %s rows as planned', pg_temp.restore_reconcile_check('after', '$identity'));"
