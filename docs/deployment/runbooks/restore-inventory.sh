@@ -17,9 +17,20 @@
 # directory of its own inside the given one, which it creates when needed. The run's directory is
 # named after its start time and process ID, and mkdir fails when it exists, so two runs never
 # share a file, and a run's verdict comes from its own files only. The run prints its directory,
-# then its report.txt. The report's last line is the verdict: "STOP: ...; escalate: see
-# blog-0046.9", or "Inventory complete. ...". Without one of those lines the inventory did not
-# complete, and no file it left is a result.
+# then its report.txt. The report's last line is the verdict:
+#
+#   STOP: a table is missing on one side; no recorded evidence proves its rows
+#   RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh
+#   Inventory complete. Rows to account for: <n>
+#
+# Without one of those lines the inventory did not complete, and no file it left is a result.
+#
+# From the same snapshot it also records, for restore-reconcile.sh, the facts that the plan checks
+# for each record of the subscriber tables and each confirmation email of the outbox: its
+# subscriber, its status, type or purpose, whether it is erased, withdrawn or consumed, and
+# fingerprints of the columns that the application never changes. It records the columns of those
+# five tables too. A fingerprint is a SHA-256, like the content lines: no address or token is
+# written or printed.
 set -euo pipefail
 umask 077
 
@@ -38,8 +49,20 @@ echo "Run directory: $directory"
 # identifies it, "table|<name>" for each table of schema public, "row|<name>|<key>" for each row of
 # each table, keyed by its primary key as a JSON array (by all its columns when it has none),
 # "content|<name>|<key>", a tab and the SHA-256 of the row's JSON for each row of a subscriber
-# table, "erased|<key>" for each subscriber whose address was erased, and "end" last. psql's \gexec
-# runs each column of each generated row, and skips a null one.
+# table, "erased|<key>" for each subscriber whose address was erased, "column|<table>|<name>|<type>"
+# for each column of the subscriber tables and the outbox, "fact|<table>|<key>" and tab-separated
+# facts for each of their rows that restore-reconcile.sh checks, and "end" last. psql's \gexec runs
+# each column of each generated row, and skips a null one.
+#
+# The facts, after the key:
+#   subscribers           status, "erased" or "address", SHA-256 of [created_at] and of
+#                         [created_at, email_canonical]
+#   subscriber_consents   subscriber key, "open" or "withdrawn", SHA-256 of the row without
+#                         withdrawn_at
+#   subscription_events   subscriber key, type, consent key or "-"
+#   subscription_tokens   subscriber key, purpose, "unused" or "consumed", SHA-256 of the row without
+#                         consumed_at
+#   outbox_events         type, subscriber key, consent key or "-"; confirmation emails only
 inventory() {
   psql --dbname="service=$1" --no-psqlrc --variable=ON_ERROR_STOP=1 --quiet --tuples-only \
     --no-align --file=- <<'SQL'
@@ -72,6 +95,51 @@ SELECT format('SELECT %L UNION ALL SELECT %L || %s FROM public.%I AS t',
 \gexec
 SELECT 'SELECT ''erased|'' || json_build_array(id)::text FROM public.subscribers WHERE email_canonical IS NULL'
  WHERE to_regclass('public.subscribers') IS NOT NULL
+\gexec
+SELECT 'column|' || c.relname || '|' || a.attname || '|' || format_type(a.atttypid, a.atttypmod)
+  FROM pg_class AS c
+  JOIN pg_attribute AS a ON a.attrelid = c.oid
+ WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
+   AND c.relname IN ('outbox_events', 'subscriber_consents', 'subscribers', 'subscription_events',
+                     'subscription_tokens')
+   AND a.attnum > 0 AND NOT a.attisdropped
+ ORDER BY 1;
+SELECT v.facts
+  FROM (VALUES
+    ('subscribers', $facts$
+      SELECT 'fact|subscribers|' || json_build_array(t.id)::text || chr(9) || t.status || chr(9)
+             || CASE WHEN t.email_canonical IS NULL THEN 'erased' ELSE 'address' END || chr(9)
+             || encode(sha256(convert_to(json_build_array(t.created_at)::text, 'UTF8')), 'hex')
+             || chr(9) || encode(sha256(convert_to(
+                  json_build_array(t.created_at, t.email_canonical)::text, 'UTF8')), 'hex')
+        FROM public.subscribers AS t$facts$),
+    ('subscriber_consents', $facts$
+      SELECT 'fact|subscriber_consents|' || json_build_array(t.id)::text || chr(9)
+             || json_build_array(t.subscriber_id)::text || chr(9)
+             || CASE WHEN t.withdrawn_at IS NULL THEN 'open' ELSE 'withdrawn' END || chr(9)
+             || encode(sha256(convert_to((to_jsonb(t) - 'withdrawn_at')::text, 'UTF8')), 'hex')
+        FROM public.subscriber_consents AS t$facts$),
+    ('subscription_events', $facts$
+      SELECT 'fact|subscription_events|' || json_build_array(t.id)::text || chr(9)
+             || json_build_array(t.subscriber_id)::text || chr(9) || t.type || chr(9)
+             || CASE WHEN t.consent_id IS NULL THEN '-'
+                     ELSE json_build_array(t.consent_id)::text END
+        FROM public.subscription_events AS t$facts$),
+    ('subscription_tokens', $facts$
+      SELECT 'fact|subscription_tokens|' || json_build_array(t.token_hash)::text || chr(9)
+             || json_build_array(t.subscriber_id)::text || chr(9) || t.purpose || chr(9)
+             || CASE WHEN t.consumed_at IS NULL THEN 'unused' ELSE 'consumed' END || chr(9)
+             || encode(sha256(convert_to((to_jsonb(t) - 'consumed_at')::text, 'UTF8')), 'hex')
+        FROM public.subscription_tokens AS t$facts$),
+    ('outbox_events', $facts$
+      SELECT 'fact|outbox_events|' || json_build_array(t.id)::text || chr(9) || t.type || chr(9)
+             || json_build_array(t.aggregate_id)::text || chr(9)
+             || CASE WHEN t.payload ->> 'consentId' IS NULL THEN '-'
+                     ELSE json_build_array(t.payload ->> 'consentId')::text END
+        FROM public.outbox_events AS t
+       WHERE t.type = 'email.subscription-confirm'$facts$)
+  ) AS v (name, facts)
+ WHERE to_regclass('public.' || v.name) IS NOT NULL
 \gexec
 SELECT 'end';
 COMMIT;
@@ -138,17 +206,17 @@ fi
 LC_ALL=C comm -23 source.erased restored.erased > erased-only-in-source
 LC_ALL=C comm -13 source.erased restored.erased > erased-only-in-restored
 
-reasons=''
-add_reason() { reasons="${reasons:+$reasons; }$1"; }
+# A table missing on one side lost what changed in it after the snapshot, and nothing recorded proves
+# its rows, so it stops. Subscriber records that differ are planned by restore-reconcile.sh, which
+# carries them only when the frozen source's history explains every difference. Every other row
+# that only the frozen source has is for the owner to account for.
 if [ -s missing-in-restored.tables ] || [ -s missing-in-source.tables ]; then
-  add_reason 'a table is missing on one side'
-fi
-if [ -s subscribers-only-in-source.rows ]; then
-  add_reason 'the frozen source has subscriber rows that the restored copy lacks'
-fi
-if [ -s subscribers-only-in-restored.rows ] || [ -s changed.rows ] ||
-  [ -s erased-only-in-source ] || [ -s erased-only-in-restored ]; then
-  add_reason 'a privacy or erasure record differs between the two sides'
+  verdict='STOP: a table is missing on one side; no recorded evidence proves its rows'
+elif [ -s subscribers-only-in-source.rows ] || [ -s subscribers-only-in-restored.rows ] ||
+  [ -s changed.rows ] || [ -s erased-only-in-source ] || [ -s erased-only-in-restored ]; then
+  verdict='RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh'
+else
+  verdict="Inventory complete. Rows to account for: $(($(wc -l < only-in-source.rows)))"
 fi
 
 {
@@ -159,11 +227,7 @@ fi
   sed 's/^/differs between the two sides: /' changed.rows
   sed 's/^/erased only in the frozen source: subscribers /' erased-only-in-source
   sed 's/^/erased only in the restored copy: subscribers /' erased-only-in-restored
-  if [ -n "$reasons" ]; then
-    echo "STOP: $reasons; escalate: see blog-0046.9"
-  else
-    echo "Inventory complete. Rows to account for: $(($(wc -l < only-in-source.rows)))"
-  fi
+  echo "$verdict"
 } > report.partial
 mv report.partial report.txt
 cat report.txt

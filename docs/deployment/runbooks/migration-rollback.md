@@ -2,7 +2,7 @@
 
 **Status:** Procedure for the reviewed migrations; not yet exercised on a hosted database
 
-**Updated:** 2026-11-28
+**Updated:** 2026-12-03
 
 Read this before you apply a release that contains migrations, and before you undo one. It lists every forward migration in [`packages/web/migrations`](../../../packages/web/migrations/) with its down file, what that file destroys or refuses, the decision for a production database, and the application releases that expect the migration. The [deployment runbook](deployment.md) sends you here from its migration step. The [rollback rehearsal](rollback-rehearsal.md) exercises one rollback and one refusal on disposable fixtures.
 
@@ -12,7 +12,7 @@ The [target platform](../target-platform.md#rollback) rule applies: data rollbac
 
 1. **Roll back the application first.** Redeploy the last known-good image ([container guide](../container.md#roll-back-an-image)). This needs no schema change when the target release already expects every applied migration (last column of the table). The first revision with a container build is `41e702f` (#169), and every image from it onward expects migrations 0001 to 0010 below. Images from `5034842` (#171) onward also expect 0011, which only adds a table, so an older image ignores it. Rolling back between retained images therefore never needs a down file.
 2. **Forward-repair a defective migration.** Write a new reviewed forward migration with the next number, its own down file and a row here. It corrects the schema or the data, and you deploy it through the normal sequence. Never edit an applied migration: its ledger checksum would differ and the migration command stops.
-3. **Restore lost or corrupted data** with the [restore steps](#restore-lost-rows) below. They restore the whole database into a new one, and stop and escalate when they cannot account for what changed after the backup.
+3. **Restore lost or corrupted data** with the [restore steps](#restore-lost-rows) below. They restore the whole database into a new one. They carry over the subscriber records that changed after the backup when the damaged database's history proves each change. They stop, with a named reason, when they cannot account for a change.
 4. **Run a down file only** when its row allows it for the data you have and the running release does not need the migration. A verified backup must also exist. Down files are reviewed reversal artifacts, not recovery tools: several destroy data, and one refuses on purpose.
 
 The migration command applies every pending migration in one transaction, under an advisory lock, and checks every recorded migration against its reviewed checksum. A failed apply leaves nothing half-applied: correct the cause, then rerun the dry run. Only a connection lost during `COMMIT` leaves the outcome uncertain. The dry run then shows which IDs are recorded.
@@ -92,10 +92,10 @@ One row per forward migration. [`migration-runbook.test.ts`](../../../packages/w
 | Migration                        | Down file                                                                                                             | When the down refuses or loses data                                                                                                                  | Decision on a production database                                                                                                              | Application rollback window                                                                               |
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `0001_content_foundation`        | [`0001_content_foundation.down.sql`](../../../packages/web/migrations/0001_content_foundation.down.sql)               | Loses all content: drops every content table. Fails while `article_authors` (0005) exists. Leaves its own ledger row                                 | Restore or forward-repair; never run the down on a database with content ([steps](#0001_content_foundation))                                   | Baseline: every PostgreSQL release since `8f7678e` (#39) needs it                                         |
-| `0002_owner_auth`                | [`0002_owner_auth.down.sql`](../../../packages/web/migrations/0002_owner_auth.down.sql)                               | Loses the owner's account, passkeys and sessions, job time zones and revision titles. Setup stays closed, so the owner is locked out                 | Forward-repair; if the down ran on data, the restore escalates ([steps](#0002_owner_auth))                                                     | Releases since `a346c90` (#49). Expand and migrate, but `previous_status` is required, so not expand-only |
+| `0002_owner_auth`                | [`0002_owner_auth.down.sql`](../../../packages/web/migrations/0002_owner_auth.down.sql)                               | Loses the owner's account, passkeys and sessions, job time zones and revision titles. Setup stays closed, so the owner is locked out                 | Forward-repair; if the down ran on data, the restore stops ([steps](#0002_owner_auth))                                                         | Releases since `a346c90` (#49). Expand and migrate, but `previous_status` is required, so not expand-only |
 | `0003_publication_version`       | [`0003_publication_version.down.sql`](../../../packages/web/migrations/0003_publication_version.down.sql)             | Loses only the publication counter, but current releases fail every reader request until it is re-applied                                            | Forward-repair; the down is data-safe only under a release older than `767efab` ([steps](#0003_publication_version))                           | Releases since `767efab` (#52). Expand-only                                                               |
 | `0004_media_asset_animation`     | [`0004_media_asset_animation.down.sql`](../../../packages/web/migrations/0004_media_asset_animation.down.sql)         | Loses the measured `animated` flags, which is harmless, but current releases fail every media upload and media edit                                  | Forward-repair; the down is data-safe only under a release older than `b9c6c4b` ([steps](#0004_media_asset_animation))                         | Releases since `b9c6c4b` (#54). Expand-only                                                               |
-| `0005_article_authors`           | [`0005_article_authors.down.sql`](../../../packages/web/migrations/0005_article_authors.down.sql)                     | Loses every byline (which authors are credited on which story, in order)                                                                             | Forward-repair; if the down ran on data, the restore escalates ([steps](#0005_article_authors))                                                | Releases since `094024a` (#84). Expand-only                                                               |
+| `0005_article_authors`           | [`0005_article_authors.down.sql`](../../../packages/web/migrations/0005_article_authors.down.sql)                     | Loses every byline (which authors are credited on which story, in order)                                                                             | Forward-repair; if the down ran on data, the restore stops ([steps](#0005_article_authors))                                                    | Releases since `094024a` (#84). Expand-only                                                               |
 | `0006_search_query_support`      | [`0006_search_query_support.down.sql`](../../../packages/web/migrations/0006_search_query_support.down.sql)           | Loses no data: drops two indexes and `pg_trgm` when nothing else uses it. Current releases need `pg_trgm` for the search typo fallback               | Forward-repair; the down is data-safe only under a release older than `b6ea3b5` ([steps](#0006_search_query_support))                          | Releases since `b6ea3b5` (#148). Expand-only                                                              |
 | `0007_outbox_retry_state`        | [`0007_outbox_retry_state.down.sql`](../../../packages/web/migrations/0007_outbox_retry_state.down.sql)               | Loses dead-letter marks and retry times. After a re-apply, former dead letters and backed-off failures are due at once, and their handlers run again | Forward-repair; if the down must run, save the retry state first and restore it before the drain resumes ([steps](#0007_outbox_retry_state))   | Releases since `b71e0f5` (#151). Expand-only                                                              |
 | `0008_subscribers_consent`       | [`0008_subscribers_consent.down.sql`](../../../packages/web/migrations/0008_subscribers_consent.down.sql)             | Loses every subscriber, consent record, subscription history entry and token, and every confirmation email event                                     | Forward-repair; never run the down while any subscriber row exists ([steps](#0008_subscribers_consent))                                        | Releases since `175bf4d` (#155). Expand-only                                                              |
@@ -114,7 +114,7 @@ The commit in the last column introduced the migration; releases from it onward 
 - **Forward:** creates the seventeen content tables: settings, authors, articles, revisions, autosaves, taxonomies, redirects, media, reusable blocks, publishing jobs, outbox, audit, idempotency records and search documents.
 - **Down:** drops all of them with their rows. Media originals stay in object storage, orphaned. It does not delete its ledger row or the ledger table, and it fails while `article_authors` (0005) still references `articles`.
 - **Decision:** never run the down on a database with content.
-- **Forward repair:** a failed first apply leaves nothing behind, because the apply is one transaction; fix the cause and apply again. Correct a defective table with a new forward migration. Recover lost or corrupted rows with the [restore steps](#restore-lost-rows). If this down ran on content, the damaged database has lost its content tables, so the restore's inventory reports them as missing, and the steps stop and escalate (blog-0046.9).
+- **Forward repair:** a failed first apply leaves nothing behind, because the apply is one transaction; fix the cause and apply again. Correct a defective table with a new forward migration. Recover lost or corrupted rows with the [restore steps](#restore-lost-rows). If this down ran on content, the damaged database has lost its content tables, so the restore's inventory reports them as missing. The steps then stop, because nothing recorded proves what changed in a dropped table after the backup ([restore step 8](#restore-lost-rows)).
 - **Disposable databases:** to reset a local or preview database, drop and recreate it instead of running this file. Running it leaves `content_schema_migrations` recording 0001, so the migration command would skip 0001 and then fail on 0002.
 - **Application rollback window:** every release that uses PostgreSQL needs it.
 
@@ -124,7 +124,7 @@ The commit in the last column introduced the migration; releases from it onward 
 - **Down:** drops the five owner tables, the two job columns and the two revision columns, then deletes its ledger row.
 - **Loses:** the owner's account, password hash, passkeys, sessions and recovery tokens; each scheduled job's time zone and previous status; and each revision's title and dek snapshot. Setup does not reopen: its completion marker lives in `idempotency_records` (0001), so after a re-apply the owner has no account and setup stays closed.
 - **Decision:** forward-repair. Never run the down on a database with an owner.
-- **Forward repair:** fix authentication or scheduling defects with a new forward migration or a code release. If the down ran on real data, do not delete the setup completion record to reopen setup. Follow the [restore steps](#restore-lost-rows), which restore the whole database, because owner, job and revision rows have to stay consistent with one another. The down dropped the owner tables, so the inventory reports them as missing, and the steps stop and escalate (blog-0046.9).
+- **Forward repair:** fix authentication or scheduling defects with a new forward migration or a code release. If the down ran on real data, do not delete the setup completion record to reopen setup. Follow the [restore steps](#restore-lost-rows), which restore the whole database, because owner, job and revision rows have to stay consistent with one another. The down dropped the owner tables, so the inventory reports them as missing. The steps then stop, because nothing recorded proves what changed in a dropped table after the backup ([restore step 8](#restore-lost-rows)).
 - **Application rollback window:** releases since `a346c90` (#49). `previous_status` is `NOT NULL` without a default, so code that predates it cannot insert publishing jobs.
 
 ### 0003_publication_version
@@ -151,7 +151,7 @@ The commit in the last column introduced the migration; releases from it onward 
 - **Down:** drops the table and deletes its ledger row. Authors themselves stay in `authors`.
 - **Loses:** every byline. Current releases read bylines for stories, author pages, related stories and the portable export.
 - **Decision:** forward-repair.
-- **Forward repair:** correct the table with a new forward migration. If the down ran on real data, follow the [restore steps](#restore-lost-rows). The down dropped `article_authors`, and with it every byline change since the backup, so the inventory reports the table as missing, and the steps stop and escalate (blog-0046.9).
+- **Forward repair:** correct the table with a new forward migration. If the down ran on real data, follow the [restore steps](#restore-lost-rows). The down dropped `article_authors`, and with it every byline change since the backup, so the inventory reports the table as missing. The steps then stop, because nothing recorded proves those bylines ([restore step 8](#restore-lost-rows)).
 - **Application rollback window:** releases since `094024a` (#84). Expand-only.
 
 ### 0006_search_query_support
@@ -206,7 +206,7 @@ The commit in the last column introduced the migration; releases from it onward 
 - **Down:** drops the four tables and the trigger function, deletes every `email.subscription-confirm` outbox event (queued or completed), and deletes its ledger row. It does not refuse. The 0010 down has to run first, and it refuses once privacy history exists, so the reverse chain stops there.
 - **Loses:** every subscriber address, consent record, subscription history entry and token, and every confirmation email event. The consent records are the magazine's proof of consent.
 - **Decision:** forward-repair. Never run the down while any subscriber row exists.
-- **Forward repair:** correct subscriber tables with a new forward migration. If the down ran on real data, follow the [restore steps](#restore-lost-rows), which restore the whole database, because consent and history rows have to stay consistent with the subscriber rows and the outbox. The down dropped the subscriber tables. An unsubscribe or erasure made after the backup is gone with them, and the restored copy would bring that address back. The inventory reports the tables as missing, and the steps stop and escalate (blog-0046.9).
+- **Forward repair:** correct subscriber tables with a new forward migration. If the down ran on real data, follow the [restore steps](#restore-lost-rows), which restore the whole database, because consent and history rows have to stay consistent with the subscriber rows and the outbox. The down dropped the subscriber tables. An unsubscribe or erasure made after the backup is gone with them, and the restored copy would bring that address back. The inventory reports the tables as missing, and the steps stop. Nothing outside those tables records what changed in them after the backup: the down file also deleted the confirmation emails of the outbox ([restore step 8](#restore-lost-rows)).
 - **Application rollback window:** releases since `175bf4d` (#155). Expand-only.
 
 ### 0009_distribution_telemetry
@@ -246,7 +246,9 @@ The commit in the last column introduced the migration; releases from it onward 
 
 ## Restore lost rows
 
-Use this when a down file ran on real data, or when rows are lost or corrupted another way. It is small on purpose. It restores the whole database from a verified backup set into a new database, and lists what the damaged database holds that the restored copy lacks. Then it either stops, or opens the restored copy once every listed row is accounted for. It never merges rows from one database into the other. Reconciling the changes made after a recovery snapshot is the follow-up blog-0046.9: whenever these steps cannot account for those changes safely, they stop and escalate to it.
+Use this when a down file ran on real data, or when rows are lost or corrupted another way. It is small on purpose. It restores the whole database from a verified backup set into a new database, and lists what the damaged database holds that the restored copy lacks.
+
+Subscriber records are privacy records. An unsubscribe, a consent withdrawal, an export or an erasure made after the backup must not be lost. So a reviewed plan carries the subscriber records that changed after the backup into the new database. It does so in one transaction, while the new database is still closed, and only when the damaged database's own history proves each change. No other row is merged: the owner accepts each other listed row as lost, or enters it again. The restored copy opens once every listed row is accounted for. Whenever these steps cannot account for a change safely, they stop, and each stop names its reason.
 
 The database and the media originals are restored together. A restored row names its original by key and SHA-256, so the bucket the application uses must hold every one of them before writes resume.
 
@@ -277,22 +279,90 @@ A whole-database restore moves the application to a new database, as a [provider
    - `only in the frozen source: <table> <key>` for each row that the damaged database has and the restored copy lacks, in every table that both sides have;
    - for the subscriber tables (`subscribers`, `subscriber_consents`, `subscription_events` and `subscription_tokens`), also `only in the restored copy: <table> <key>`; `differs between the two sides: <table> <key>` for a row that both sides hold under the same key with other contents, which it finds by a SHA-256 fingerprint of each row; and each subscriber whose address was erased on one side only.
 
-   The last line is the verdict: `STOP: <reasons>; escalate: see blog-0046.9`, or `Inventory complete. Rows to account for: <n>`. Without one of these lines the inventory did not complete: correct the cause and run it again. Keep the run's `report.txt` with the private incident record, and delete the other files once the restore is accepted.
+   From the same snapshot, it also records facts about each subscriber record and each confirmation email of the outbox, which step 8 checks:
+   - its subscriber;
+   - its status, type or purpose;
+   - whether it is erased, withdrawn or consumed;
+   - fingerprints of the columns that the application never changes.
 
-   The inventory cannot show a row that changed in place or was deleted after the snapshot, apart from the subscriber records, which it compares both ways and by contents. The restored copy holds such rows as they were at the snapshot. For example, an outbox event completed after the snapshot is pending again there, and the drain sends its email a second time.
+   It never records an address or a token.
 
-8. **Stop and escalate, or account for every listed row.** Stop when any of these holds:
-   - the report lists a row of a subscriber table, in either direction. A token issued after the snapshot belongs to an email already sent, and without it that email's unsubscribe link fails;
-   - a privacy or erasure record differs between the two sides, compared by ID and by contents: the subscription history, with its unsubscribes, exports and erasures; a record that kept its ID but changed, such as a consent with another withdrawal date or consent version; and the set of erased subscribers;
-   - a table is missing on either side, as after a down file that dropped it. What changed in that table after the snapshot is gone with it;
-   - you cannot account for every listed row.
+   The last line is the verdict:
+   - `STOP: a table is missing on one side; no recorded evidence proves its rows`: stop, as step 8 says;
+   - `RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh`: reconcile them in step 8;
+   - `Inventory complete. Rows to account for: <n>`: no subscriber record differs. Account for the listed rows in step 8.
 
-   The script's verdict says `STOP` for the first three by itself. Then switch nothing. Keep the site in maintenance, or reopen the damaged database as at the end of [step 6 of the provider exit](provider-exit.md#6-freeze-the-old-provider). Record the report and the decision in the incident record, and escalate: see blog-0046.9.
+   Without one of these lines the inventory did not complete: correct the cause and run it again. Keep the run's `report.txt` with the private incident record. Step 8 reads the run's other files, so delete them only once the restore is accepted.
 
-   Otherwise, record for each listed row whether the owner accepts it as lost, or will enter it again by hand in the workspace after step 10. For example, the owner's sign-in sessions are lost, and the owner signs in again. Page-view and Web Vitals aggregates are lost too; they hold no personal data. An edit made after the snapshot shows as its revisions and audit events: the owner makes it again, or accepts its loss. There is no automated merge: nothing is copied from the damaged database into the new one.
+   The inventory cannot show a row that changed in place or was deleted after the snapshot, apart from the subscriber records, which it compares both ways and by contents. The restored copy holds such rows as they were at the snapshot. For example, an outbox event completed after the snapshot is pending again there, and the drain sends its email a second time. The email handlers check the subscriber again before they send. So once step 8 has carried the subscriber records over, nobody who unsubscribed or was erased after the snapshot receives that email.
+
+8. **Reconcile the subscriber records, then stop or account for every listed row.** When the inventory's verdict is `RECONCILE`, plan the reconciliation, with `inventory_run` set to the run directory that the inventory printed:
+
+   ```sh
+   inventory_run='<inventory run directory>'
+   bash docs/deployment/runbooks/restore-reconcile.sh "$inventory_run" "$private_dir/reconcile"
+   ```
+
+   [`restore-reconcile.sh`](restore-reconcile.sh) plans to make the restored copy's subscriber tables equal to the damaged database's, row by row, by identity. It does so only when the damaged database's own history, which is append-only, explains every difference as a change that the application made after the snapshot:
+   - every subscriber, consent and subscription event of the restored copy is still in the damaged database, and no event changed;
+   - a new subscriber or consent comes with its new `confirmation-requested` event;
+   - a changed subscriber keeps its creation time and its address, or its address was erased with a new `erased` event. A new status comes with the event that leads to it;
+   - a consent changes only by its withdrawal, with a new `unsubscribed` or `erased` event. A token changes only by its use, with a new `confirmed` or `unsubscribed` event;
+   - a token that only the restored copy holds belongs to a subscriber that a new `erased` event erased. Erasure deletes every token, so the plan deletes that token too.
+
+   A "new" event is one that only the damaged database holds, matched by its ID. A token issued after the snapshot is carried without an event, because the email with its link has already gone out. A confirmation email of the outbox travels with the new consent it was queued for, in the state it has. Its handler checks the subscriber again before it sends. The plan carries no other row.
+
+   Nothing is compared by time. So a privacy change stamped before `snapshotAt` and committed after it is carried like any other change.
+
+   The script reads the inventory's files, and both databases in read-only transactions for exactly the rows it plans. It changes nothing. It writes into a new run directory of its own inside `$private_dir/reconcile`, as the inventory does, and prints `Run directory: <path>`, then that directory's `summary.txt`:
+   - one line for each planned row, `insert:`, `update:` or `delete:` with its table and key, in the order the plan applies them;
+   - or a `stop:` line for each record that it cannot carry.
+
+   The last line is the verdict, `Plan ready. Rows to apply: <k>; rows left for the owner: <m>` or `STOP: <reasons>`.
+
+   It never prints an address or a token. A token row's key is the SHA-256 that the database keeps in place of the token. The run directory also holds two more files:
+   - `plan.sql`, which holds the rows that the plan carries, addresses included, so it never leaves the private directory;
+   - `expected-report.txt`, the report that the inventory must print after the apply.
+
+   Keep `summary.txt` with the incident record. Delete the run's other files, `plan.sql` included, once the restore is accepted.
+
+   When the plan is ready, apply it to the restored copy in one transaction, while the copy is still closed to the public. Set `plan_run` to the run directory that the plan printed:
+
+   ```sh
+   plan_run='<reconcile run directory>'
+   psql --dbname=service=magazine-new --no-psqlrc --variable=ON_ERROR_STOP=1 --single-transaction \
+     --quiet --tuples-only --no-align --file="$plan_run/plan.sql"
+   ```
+
+   **Pass:** `psql` exits 0 and prints `Plan applied: <k> rows as planned`, with the `<k>` of the summary.
+
+   Before it changes anything, the plan checks that it runs in one transaction, on the database that the inventory read as the restored copy, and that every row it changes is still as the inventory read it. After its changes, it checks that every planned row matches the damaged database. When a check fails, it prints the table and key, never the row. Any failure rolls the whole transaction back, and nothing changes: run the inventory and the plan again, once. A plan applies only once: a second apply fails its checks and changes nothing.
+
+   Then run the inventory again, and compare its report with the plan's expectation:
+
+   ```sh
+   bash docs/deployment/runbooks/restore-inventory.sh "$private_dir/inventory"
+   after_run='<new inventory run directory>'
+   cmp "$plan_run/expected-report.txt" "$after_run/report.txt"
+   ```
+
+   **Pass:** `cmp` prints nothing and exits 0. The new report lists no subscriber record, and ends with `Inventory complete. Rows to account for: <m>`, with the `<m>` of the summary. It lists the rows left for the owner, and nothing else.
+
+   Stop when any of these holds. Each is named in the verdict that reports it:
+   - **A table is missing on one side** (the inventory's `STOP`), as after a down file that dropped it. What changed in that table after the snapshot is gone with it, and nothing recorded proves its rows. Only one thing would prove them: a complete copy of the table, taken from the damaged database after its last possible write and before the down file ran, with its row count and SHA-256 recorded at that time. No step here takes one. For the subscriber tables nothing else can stand in for it, because the 0008 down file also deletes every confirmation email of the outbox.
+   - **The frozen source lacks privacy records that the restored copy holds** (the plan's `STOP`). This is a subscriber, consent or subscription event that only the restored copy holds, or a token that only it holds without a new erasure. The damaged database's history is then incomplete, so a change after the snapshot may be lost as well.
+   - **A privacy record changed in a way the application never makes.** Examples are a consent with another consent version, a subscription event that differs, and an address that changed or came back after an erasure.
+   - **A privacy change has no matching event in the frozen source's history.** Examples are a withdrawal without a new `unsubscribed` or `erased` event, and a new status without the event that leads to it.
+   - **A database changed after the inventory**, or **the two sides' subscriber or outbox tables differ in their columns**. Run the inventory and the plan again once, and stop if the plan stops again.
+   - The apply fails again, or `cmp` reports a difference.
+   - You cannot account for every row left for the owner.
+
+   Then switch nothing. Keep the site in maintenance, or reopen the damaged database as at the end of [step 6 of the provider exit](provider-exit.md#6-freeze-the-old-provider). The damaged database holds every privacy record, so a reopen loses none of them. Record the reports, the plan's summary and the decision in the incident record.
+
+   Otherwise, account for the rows of the last report: these are the rows left for the owner. For each, record whether the owner accepts it as lost, or will enter it again by hand in the workspace after step 10. For example, the owner's sign-in sessions are lost, and the owner signs in again. Page-view and Web Vitals aggregates are lost too; they hold no personal data. An edit made after the snapshot shows as its revisions and audit events: the owner makes it again, or accepts its loss. Subscriber records are never in that list, because the plan carried them. No other row is copied from the damaged database into the new one.
 
 9. **Check the restored copy before opening, closed to the public.** Keep the public on the maintenance page. First add a settings line to the freeze record of step 1: the secret-manager entries of the service's current `DATABASE_URL` and media settings, which a [reopen](provider-exit.md#6-freeze-the-old-provider) puts back. Then point the application's `DATABASE_URL` at the new database and the role of step 5, and its media settings at the chosen bucket when it changed. A container keeps the environment it was created with: start a new container from the same image under a new name, and leave the one that the freeze stopped as it is. Start it with the schedulers still disabled, reachable from the verifying machine only, as in [step 10 of the provider exit](provider-exit.md#10-start-and-check-the-new-provider-closed-to-the-public). The firewall or proxy sends only that machine to the application, and everyone else still gets the maintenance page (provider not chosen). From that machine, run the full [restore contract](../backup-restore.md#restore-drill) against it, with every check of item 3 of that step 10: health and the revision evidence, a published story with its images, owner sign-in with a draft preview and sign-out, the redirects, the schedule records, search, export generation and audit readability. Three of them use this restore's own evidence instead of the old database:
-   - **Content kinds:** run that item's count of each kind on `magazine-new-app` alone. The new database holds the verified set, whose row counts step 6 compared with the drill's evidence, so a kind that counts `0` there is in its empty state. Rows that only the damaged database holds are those that step 8 accounted for.
+   - **Content kinds:** run that item's count of each kind on `magazine-new-app` alone. The new database holds the verified set, whose row counts step 6 compared with the drill's evidence, so a kind that counts `0` there is in its empty state. Rows that only the damaged database holds are those that step 8 carried over or accounted for.
    - **Export generation:** the drill of step 2 generated and validated the portable export of this set, and step 3 copied the drill's target. Its evidence records the export digest. The owner still exports one subscriber on the restored copy, or the check is not applicable when no subscriber has an address, as that item says. Here the incident record and its private directory take the place of the move record and the exit's private directory. Use an address that the owner holds. If the owner holds none, they first subscribe their own address from the verifying machine. That subscription is real and stays, its confirmation email goes out once the drain resumes, and it is one of the checks' own writes.
    - **Audit readability:** compare the count with the `audit_events` count in the drill's evidence, not with the damaged database, which can hold events from after the snapshot.
 
@@ -306,4 +376,11 @@ A whole-database restore moves the application to a new database, as a [provider
 
     **Pass:** as in [step 11 of the provider exit](provider-exit.md#11-open-the-new-provider-the-write-enable-checkpoint). The canonical origin's health check passes, the first scheduler runs answer HTTP 200, stories that fell due during the freeze are published, and the owner can sign in and save. The incident record holds the set name of the first backup of the recovered pair and, from the release that records backup runs, the scheduler-run backup matched to its row in the new database, both from before the checkpoint. From the checkpoint on, the new database holds writes that the damaged one lacks, so going back is no longer a reopen. Keep the damaged database, with the lockout of its freeze record in place, until the owner confirms the content.
 
-Record the set ID, the freeze record and the freeze time, the inventory report, each listed row with whether it was accepted as lost or entered again, the set name of the first backup of the recovered pair, the logged times of the matched scheduler-run backup, the write-enable checkpoint time, the steps and the outcome in the incident record, without content or credentials.
+Record the following in the incident record, without content or credentials:
+
+- the set ID, the freeze record and the freeze time;
+- the inventory reports, the plan's summary, the apply's output and the comparison;
+- each row left for the owner, with whether it was accepted as lost or entered again;
+- the set name of the first backup of the recovered pair, and the logged times of the matched scheduler-run backup;
+- the write-enable checkpoint time;
+- the steps and the outcome.
