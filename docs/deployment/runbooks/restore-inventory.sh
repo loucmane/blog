@@ -27,10 +27,11 @@
 #
 # From the same snapshot it also records, for restore-reconcile.sh, the facts that the plan checks
 # for each record of the subscriber tables and each confirmation email of the outbox: its
-# subscriber, its status, type or purpose, whether it is erased, withdrawn or consumed, and
-# fingerprints of the columns that the application never changes. It records the columns of those
-# five tables too. A fingerprint is a SHA-256, like the content lines: no address or token is
-# written or printed.
+# subscriber, its status, type or purpose, whether it is erased, withdrawn or consumed,
+# fingerprints of the columns that the application never changes, and a fingerprint of each time
+# that the application sets, so that a change can be matched to the event that made it. It records
+# the columns of those five tables too. A fingerprint is a SHA-256, like the content lines: no
+# address or token is written or printed.
 set -euo pipefail
 umask 077
 
@@ -54,14 +55,17 @@ echo "Run directory: $directory"
 # facts for each of their rows that restore-reconcile.sh checks, and "end" last. psql's \gexec runs
 # each column of each generated row, and skips a null one.
 #
-# The facts, after the key:
+# The facts, after the key. A time is the SHA-256 of [time], or "-" when it is null, so that two
+# equal times have equal facts, whichever table holds them:
 #   subscribers           status, "erased" or "address", SHA-256 of [created_at] and of
-#                         [created_at, email_canonical]
+#                         [created_at, email_canonical], the times confirmed_at, unsubscribed_at and
+#                         updated_at, SHA-256 of the row without the five columns that the
+#                         application changes (email_canonical, status and those three times)
 #   subscriber_consents   subscriber key, "open" or "withdrawn", SHA-256 of the row without
-#                         withdrawn_at
-#   subscription_events   subscriber key, type, consent key or "-"
+#                         withdrawn_at, the time withdrawn_at
+#   subscription_events   subscriber key, type, consent key or "-", the time created_at
 #   subscription_tokens   subscriber key, purpose, "unused" or "consumed", SHA-256 of the row without
-#                         consumed_at
+#                         consumed_at, the time consumed_at
 #   outbox_events         type, subscriber key, consent key or "-"; confirmation emails only
 inventory() {
   psql --dbname="service=$1" --no-psqlrc --variable=ON_ERROR_STOP=1 --quiet --tuples-only \
@@ -112,24 +116,36 @@ SELECT v.facts
              || encode(sha256(convert_to(json_build_array(t.created_at)::text, 'UTF8')), 'hex')
              || chr(9) || encode(sha256(convert_to(
                   json_build_array(t.created_at, t.email_canonical)::text, 'UTF8')), 'hex')
+             || chr(9) || CASE WHEN t.confirmed_at IS NULL THEN '-' ELSE encode(sha256(convert_to(
+                  json_build_array(t.confirmed_at)::text, 'UTF8')), 'hex') END
+             || chr(9) || CASE WHEN t.unsubscribed_at IS NULL THEN '-' ELSE encode(sha256(convert_to(
+                  json_build_array(t.unsubscribed_at)::text, 'UTF8')), 'hex') END
+             || chr(9) || encode(sha256(convert_to(json_build_array(t.updated_at)::text, 'UTF8')), 'hex')
+             || chr(9) || encode(sha256(convert_to((to_jsonb(t) - ARRAY['email_canonical', 'status',
+                  'confirmed_at', 'unsubscribed_at', 'updated_at'])::text, 'UTF8')), 'hex')
         FROM public.subscribers AS t$facts$),
     ('subscriber_consents', $facts$
       SELECT 'fact|subscriber_consents|' || json_build_array(t.id)::text || chr(9)
              || json_build_array(t.subscriber_id)::text || chr(9)
              || CASE WHEN t.withdrawn_at IS NULL THEN 'open' ELSE 'withdrawn' END || chr(9)
              || encode(sha256(convert_to((to_jsonb(t) - 'withdrawn_at')::text, 'UTF8')), 'hex')
+             || chr(9) || CASE WHEN t.withdrawn_at IS NULL THEN '-' ELSE encode(sha256(convert_to(
+                  json_build_array(t.withdrawn_at)::text, 'UTF8')), 'hex') END
         FROM public.subscriber_consents AS t$facts$),
     ('subscription_events', $facts$
       SELECT 'fact|subscription_events|' || json_build_array(t.id)::text || chr(9)
              || json_build_array(t.subscriber_id)::text || chr(9) || t.type || chr(9)
              || CASE WHEN t.consent_id IS NULL THEN '-'
                      ELSE json_build_array(t.consent_id)::text END
+             || chr(9) || encode(sha256(convert_to(json_build_array(t.created_at)::text, 'UTF8')), 'hex')
         FROM public.subscription_events AS t$facts$),
     ('subscription_tokens', $facts$
       SELECT 'fact|subscription_tokens|' || json_build_array(t.token_hash)::text || chr(9)
              || json_build_array(t.subscriber_id)::text || chr(9) || t.purpose || chr(9)
              || CASE WHEN t.consumed_at IS NULL THEN 'unused' ELSE 'consumed' END || chr(9)
              || encode(sha256(convert_to((to_jsonb(t) - 'consumed_at')::text, 'UTF8')), 'hex')
+             || chr(9) || CASE WHEN t.consumed_at IS NULL THEN '-' ELSE encode(sha256(convert_to(
+                  json_build_array(t.consumed_at)::text, 'UTF8')), 'hex') END
         FROM public.subscription_tokens AS t$facts$),
     ('outbox_events', $facts$
       SELECT 'fact|outbox_events|' || json_build_array(t.id)::text || chr(9) || t.type || chr(9)

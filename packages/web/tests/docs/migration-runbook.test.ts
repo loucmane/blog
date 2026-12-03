@@ -1675,6 +1675,8 @@ interface SubscriberFixture {
   readonly email: string | null
   readonly createdAt?: string
   readonly updatedAt?: string
+  readonly confirmedAt?: string
+  readonly unsubscribedAt?: string
 }
 
 interface ConsentFixture {
@@ -1738,10 +1740,12 @@ const fixtureColumns: Readonly<Record<string, readonly string[]>> = {
     'withdrawn_at|timestamp with time zone',
   ],
   subscribers: [
+    'confirmed_at|timestamp with time zone',
     'created_at|timestamp with time zone',
     'email_canonical|text',
     'id|text',
     'status|text',
+    'unsubscribed_at|timestamp with time zone',
     'updated_at|timestamp with time zone',
   ],
   subscription_events: [
@@ -1765,16 +1769,26 @@ function fixtureHash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+/** A time as the inventory's facts give it: the fingerprint of [time], or "-" for none. */
+function fixtureTimeFact(time: string | undefined): string {
+  return time === undefined ? '-' : fixtureHash([time])
+}
+
 /** A row's key as the inventory prints it: its primary key as a JSON array. */
 function fixtureKey(id: string): string {
   return JSON.stringify([id])
 }
 
-function withoutColumn(
+/** A row's text as the reconciliation reads it from the frozen source: hexadecimal UTF-8. */
+function hexadecimal(text: string): string {
+  return Buffer.from(text, 'utf8').toString('hex')
+}
+
+function withoutColumns(
   row: Readonly<Record<string, unknown>>,
-  column: string,
+  ...columns: readonly string[]
 ): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(row).filter(([name]) => name !== column))
+  return Object.fromEntries(Object.entries(row).filter(([name]) => !columns.includes(name)))
 }
 
 /** The rows of the subscriber tables and the outbox of a fixture, with their facts. */
@@ -1783,21 +1797,38 @@ function fixtureRows(database: PrivacyDatabase): FixtureRow[] {
   const rows: FixtureRow[] = [
     ...Object.entries(database.subscribers ?? {}).map(([id, subscriber]) => {
       const created = subscriber.createdAt ?? fixtureTime
+      const updated = subscriber.updatedAt ?? created
+      const row = {
+        id,
+        email_canonical: subscriber.email,
+        status: subscriber.status,
+        created_at: created,
+        updated_at: updated,
+        confirmed_at: subscriber.confirmedAt ?? null,
+        unsubscribed_at: subscriber.unsubscribedAt ?? null,
+      }
       return {
         table: 'subscribers',
         id,
-        row: {
-          id,
-          email_canonical: subscriber.email,
-          status: subscriber.status,
-          created_at: created,
-          updated_at: subscriber.updatedAt ?? created,
-        },
+        row,
         facts: [
           subscriber.status,
           subscriber.email === null ? 'erased' : 'address',
           fixtureHash([created]),
           fixtureHash([created, subscriber.email]),
+          fixtureTimeFact(subscriber.confirmedAt),
+          fixtureTimeFact(subscriber.unsubscribedAt),
+          fixtureTimeFact(updated),
+          fixtureHash(
+            withoutColumns(
+              row,
+              'email_canonical',
+              'status',
+              'confirmed_at',
+              'unsubscribed_at',
+              'updated_at',
+            ),
+          ),
         ],
       }
     }),
@@ -1815,26 +1846,31 @@ function fixtureRows(database: PrivacyDatabase): FixtureRow[] {
         facts: [
           fixtureKey(consent.subscriber),
           consent.withdrawnAt === undefined ? 'open' : 'withdrawn',
-          fixtureHash(withoutColumn(row, 'withdrawn_at')),
+          fixtureHash(withoutColumns(row, 'withdrawn_at')),
+          fixtureTimeFact(consent.withdrawnAt),
         ],
       }
     }),
-    ...Object.entries(database.events ?? {}).map(([id, event]) => ({
-      table: 'subscription_events',
-      id,
-      row: {
+    ...Object.entries(database.events ?? {}).map(([id, event]) => {
+      const created = event.createdAt ?? fixtureTime
+      return {
+        table: 'subscription_events',
         id,
-        subscriber_id: event.subscriber,
-        type: event.type,
-        consent_id: event.consent ?? null,
-        created_at: event.createdAt ?? fixtureTime,
-      },
-      facts: [
-        fixtureKey(event.subscriber),
-        event.type,
-        event.consent === undefined ? '-' : fixtureKey(event.consent),
-      ],
-    })),
+        row: {
+          id,
+          subscriber_id: event.subscriber,
+          type: event.type,
+          consent_id: event.consent ?? null,
+          created_at: created,
+        },
+        facts: [
+          fixtureKey(event.subscriber),
+          event.type,
+          event.consent === undefined ? '-' : fixtureKey(event.consent),
+          fixtureTimeFact(created),
+        ],
+      }
+    }),
     ...Object.entries(database.tokens ?? {}).map(([id, token]) => {
       const row = {
         token_hash: id,
@@ -1851,7 +1887,8 @@ function fixtureRows(database: PrivacyDatabase): FixtureRow[] {
           fixtureKey(token.subscriber),
           token.purpose,
           token.consumedAt === undefined ? 'unused' : 'consumed',
-          fixtureHash(withoutColumn(row, 'consumed_at')),
+          fixtureHash(withoutColumns(row, 'consumed_at')),
+          fixtureTimeFact(token.consumedAt),
         ],
       }
     }),
@@ -1915,8 +1952,9 @@ function privacyInventory(database: string, fixture: PrivacyDatabase): string[] 
 
 /**
  * What restore-reconcile.sh's read of the planned rows prints for a fixture database: each row of
- * the subscriber tables and the outbox with its fingerprint and, on the frozen source, a statement
- * that shows the row. The real read prints only the planned rows; the script picks those.
+ * the subscriber tables and the outbox with its fingerprint and, on the frozen source, the row in
+ * hexadecimal and a statement that names the row by its key only. The real read prints only the
+ * planned rows; the script picks those.
  */
 function currentRows(fixture: PrivacyDatabase, frozen: boolean): string[] {
   return [
@@ -1925,7 +1963,12 @@ function currentRows(fixture: PrivacyDatabase, frozen: boolean): string[] {
         table,
         fixtureKey(id),
         fixtureHash(row),
-        frozen ? `-- stand-in statement for ${table} ${JSON.stringify(row)}` : '',
+        ...(frozen
+          ? [
+              hexadecimal(JSON.stringify(row)),
+              `-- stand-in statement for ${table} ${fixtureKey(id)}`,
+            ]
+          : []),
       ].join('\t'),
     ),
     'end',
@@ -2112,7 +2155,9 @@ function shown(run: Reconciliation): string {
 
 /** A confirmed subscriber with a consent, its history and an unused unsubscribe token. */
 const confirmedReader = {
-  subscribers: { 'subscriber-1': { status: 'confirmed', email: 'reader@example.test' } },
+  subscribers: {
+    'subscriber-1': { status: 'confirmed', email: 'reader@example.test', confirmedAt: fixtureTime },
+  },
   consents: { 'consent-1': { subscriber: 'subscriber-1' } },
   events: {
     'event-1': {
@@ -2125,10 +2170,18 @@ const confirmedReader = {
   tokens: { 'token-1': { subscriber: 'subscriber-1', purpose: 'unsubscribe' } },
 } as const satisfies PrivacyDatabase
 
-/** The confirmed reader after an erasure: no address, consent withdrawn, no token. */
+/**
+ * The confirmed reader after an erasure: no address, no confirmation time, unsubscribed at the
+ * erasure, consent withdrawn, no token.
+ */
 const erasedReader = {
   subscribers: {
-    'subscriber-1': { status: 'unsubscribed', email: null, updatedAt: '2026-11-20T09:59:59+00:00' },
+    'subscriber-1': {
+      status: 'unsubscribed',
+      email: null,
+      updatedAt: '2026-11-20T09:59:59+00:00',
+      unsubscribedAt: '2026-11-20T09:59:59+00:00',
+    },
   },
   consents: {
     'consent-1': { subscriber: 'subscriber-1', withdrawnAt: '2026-11-20T09:59:59+00:00' },
@@ -2152,7 +2205,13 @@ describe('restore reconciliation', () => {
     const run = await reconcile(
       {
         subscribers: {
-          'subscriber-1': { status: 'unsubscribed', email: 'reader@example.test', updatedAt: at },
+          'subscriber-1': {
+            status: 'unsubscribed',
+            email: 'reader@example.test',
+            updatedAt: at,
+            confirmedAt: fixtureTime,
+            unsubscribedAt: at,
+          },
         },
         consents: { 'consent-1': { subscriber: 'subscriber-1', withdrawnAt: at } },
         events: {
@@ -2188,28 +2247,56 @@ describe('restore reconciliation', () => {
       status: 'confirmed',
       created_at: fixtureTime,
       updated_at: fixtureTime,
+      confirmed_at: fixtureTime,
+      unsubscribed_at: null,
+    }
+    const unsubscribed = {
+      ...subscriber,
+      status: 'unsubscribed',
+      updated_at: at,
+      unsubscribed_at: at,
     }
     const before = fixtureHash(subscriber)
-    const after = fixtureHash({ ...subscriber, status: 'unsubscribed', updated_at: at })
-    // The plan applies the frozen source's statements in the planned order, between its checks.
+    const after = fixtureHash(unsubscribed)
+    // The plan locks the tables before any check reads a row, loads the frozen source's rows as
+    // bind parameters, and applies statements that name each row by its key only, in the planned
+    // order, between its checks.
     const plan = run.plan ?? ''
+    const identity = 'restored|16384|2026-11-27 13:00:00+00'
     const order = [
       '\\set ON_ERROR_STOP 1',
       '\\set VERBOSITY terse',
       'SAVEPOINT restore_reconcile;',
+      "SET LOCAL lock_timeout = '1min';",
+      'LOCK TABLE public.subscribers, public.subscriber_consents, public.subscription_events,\n  public.subscription_tokens, public.outbox_events IN SHARE ROW EXCLUSIVE MODE;',
+      'SET LOCAL log_parameter_max_length_on_error = 0;',
+      'CREATE TEMP TABLE restore_reconcile_rows (',
       `  (1, 'subscribers', 'id', '["subscriber-1"]', 'update', '${before}', '${after}'),\n`,
       `  (3, 'subscription_events', 'id', '["event-3"]', 'insert', NULL, '`,
       `  (4, 'subscription_tokens', 'token_hash', '["token-1"]', 'update', '`,
-      "SELECT pg_temp.restore_reconcile_check('before', 'restored|16384|2026-11-27 13:00:00+00') AS restore_reconcile_before \\gset",
-      '-- stand-in statement for subscribers {"id":"subscriber-1"',
-      '-- stand-in statement for subscriber_consents {"id":"consent-1"',
-      '-- stand-in statement for subscription_events {"id":"event-3"',
-      '-- stand-in statement for subscription_tokens {"token_hash":"token-1"',
-      "SELECT format('Plan applied: %s rows as planned', pg_temp.restore_reconcile_check('after', 'restored|16384|2026-11-27 13:00:00+00'));",
+      `UPDATE restore_reconcile_rows SET content = $1 WHERE ordinal = 1 \\bind '${hexadecimal(JSON.stringify(unsubscribed))}' \\g\n`,
+      'UPDATE restore_reconcile_rows SET content = $1 WHERE ordinal = 4 \\bind ',
+      'CREATE FUNCTION pg_temp.restore_reconcile_check(phase text, expected_identity text)',
+      `SELECT pg_temp.restore_reconcile_check('before', '${identity}') AS restore_reconcile_before \\gset`,
+      '-- stand-in statement for subscribers ["subscriber-1"]',
+      '-- stand-in statement for subscriber_consents ["consent-1"]',
+      '-- stand-in statement for subscription_events ["event-3"]',
+      '-- stand-in statement for subscription_tokens ["token-1"]',
+      `SELECT format('Plan applied: %s rows as planned', pg_temp.restore_reconcile_check('after', '${identity}'));`,
       'RELEASE SAVEPOINT restore_reconcile;',
     ].map((text) => plan.indexOf(text))
     expect(order.every((position) => position >= 0)).toBe(true)
     expect([...order].sort((left, right) => left - right)).toEqual(order)
+    // A row is in plan.sql only as the hexadecimal parameter of the line that loads it: no
+    // statement holds it in its text, so no server log of a failing statement can show it.
+    expect(plan).not.toContain('reader@example.test')
+    const holding = plan
+      .split('\n')
+      .filter((line) => line.includes(hexadecimal('reader@example.test')))
+    expect(holding).toHaveLength(1)
+    expect(holding[0]).toMatch(
+      /^UPDATE restore_reconcile_rows SET content = \$1 WHERE ordinal = 1 \\bind '[0-9a-f]+' \\g$/,
+    )
   })
 
   it('carries an erasure that only the frozen source holds, though the restored copy keeps the address', async () => {
@@ -2250,6 +2337,7 @@ describe('restore reconciliation', () => {
     )
     // The frozen source's row has no address, and the plan never reads the restored copy's.
     expect(`${shown(run)}${run.plan ?? ''}`).not.toContain('reader@example.test')
+    expect(run.plan).not.toContain(hexadecimal('reader@example.test'))
     expect(run.plan).toContain(
       `DELETE FROM public.subscription_tokens AS t WHERE t.token_hash = ('["token-1"]'::json ->> 0);`,
     )
@@ -2340,12 +2428,227 @@ describe('restore reconciliation', () => {
         '',
       ].join('\n'),
     )
-    // The address goes into plan.sql, which stays in the private directory, and nowhere else.
-    expect(run.plan).toContain('new-reader@example.test')
+    // The address goes into plan.sql, which stays in the private directory, as a bind parameter in
+    // hexadecimal, and nowhere else.
+    expect(run.plan).toContain(hexadecimal('new-reader@example.test'))
+    expect(run.plan).not.toContain('new-reader@example.test')
     for (const address of ['new-reader@example.test', 'reader@example.test']) {
       expect(shown(run)).not.toContain(address)
+      expect(shown(run)).not.toContain(hexadecimal(address))
     }
-    expect(Object.keys(run.files).sort()).toContain('plan.sql')
+    // plan.sql is the only file that keeps the rows: the working files that held them are gone.
+    expect(Object.keys(run.files).sort()).toEqual([
+      'carried.rows',
+      'current.sql',
+      'decisions',
+      'expectations.values',
+      'expected-report.txt',
+      'owner.rows',
+      'plan.sql',
+      'planned',
+      'restored.columns',
+      'restored.current',
+      'restored.records',
+      'source.columns',
+      'source.records',
+      'stops',
+      'summary.txt',
+      'wanted.values',
+    ])
+  })
+
+  it('plans a reader who unsubscribed, asked again and confirmed after the snapshot, each change at the time of its event', async () => {
+    const unsubscribedAt = '2026-11-21T08:00:00+00:00'
+    const askedAt = '2026-11-22T08:00:00+00:00'
+    const confirmedAt = '2026-11-22T08:05:00+00:00'
+    const run = await reconcile(
+      {
+        subscribers: {
+          'subscriber-1': {
+            status: 'confirmed',
+            email: 'reader@example.test',
+            confirmedAt,
+            updatedAt: confirmedAt,
+          },
+        },
+        consents: {
+          'consent-1': { subscriber: 'subscriber-1', withdrawnAt: unsubscribedAt },
+          'consent-2': { subscriber: 'subscriber-1' },
+        },
+        events: {
+          ...confirmedReader.events,
+          'event-3': {
+            subscriber: 'subscriber-1',
+            type: 'unsubscribed',
+            createdAt: unsubscribedAt,
+          },
+          'event-4': {
+            subscriber: 'subscriber-1',
+            type: 'confirmation-requested',
+            consent: 'consent-2',
+            createdAt: askedAt,
+          },
+          'event-5': {
+            subscriber: 'subscriber-1',
+            type: 'confirmed',
+            consent: 'consent-2',
+            createdAt: confirmedAt,
+          },
+        },
+        tokens: {
+          'token-1': {
+            subscriber: 'subscriber-1',
+            purpose: 'unsubscribe',
+            consumedAt: unsubscribedAt,
+          },
+          'token-2': {
+            subscriber: 'subscriber-1',
+            purpose: 'confirm',
+            consent: 'consent-2',
+            consumedAt: confirmedAt,
+          },
+        },
+        outbox: {
+          'outbox-1': {
+            type: 'email.subscription-confirm',
+            subscriber: 'subscriber-1',
+            consent: 'consent-2',
+          },
+        },
+      },
+      confirmedReader,
+    )
+    expect(run.summary).toBe(
+      [
+        'update: subscribers ["subscriber-1"]',
+        'update: subscriber_consents ["consent-1"]',
+        'insert: subscriber_consents ["consent-2"]',
+        'insert: subscription_events ["event-3"]',
+        'insert: subscription_events ["event-4"]',
+        'insert: subscription_events ["event-5"]',
+        'update: subscription_tokens ["token-1"]',
+        'insert: subscription_tokens ["token-2"]',
+        'insert: outbox_events ["outbox-1"]',
+        planReady(9, 0),
+        '',
+      ].join('\n'),
+    )
+  })
+
+  it('stops on a subscriber field that its new events do not explain, an export above all', async () => {
+    const at = '2026-11-21T08:00:00+00:00'
+    const exported = (createdAt: string) =>
+      ({
+        ...confirmedReader.events,
+        'event-3': { subscriber: 'subscriber-1', type: 'exported', createdAt },
+      }) as const
+    const changed = 'STOP: a privacy record changed in a way the application never makes'
+    // An export appends its event and changes no field, so it explains no new confirmation time,
+    // not even one at its own time.
+    const confirmation = await reconcile(
+      {
+        ...confirmedReader,
+        subscribers: {
+          'subscriber-1': { status: 'confirmed', email: 'reader@example.test', confirmedAt: at },
+        },
+        events: exported(at),
+      },
+      confirmedReader,
+    )
+    expect(confirmation.summary).toBe(
+      [
+        'stop: subscribers ["subscriber-1"]: its confirmed_at changed in a way that no new event explains',
+        changed,
+        '',
+      ].join('\n'),
+    )
+    expect(confirmation.plan).toBeUndefined()
+    // No event of the application changes a creation time.
+    const creation = await reconcile(
+      {
+        ...confirmedReader,
+        subscribers: {
+          'subscriber-1': {
+            status: 'confirmed',
+            email: 'reader@example.test',
+            confirmedAt: fixtureTime,
+            createdAt: '2026-10-01T10:00:00+00:00',
+            updatedAt: fixtureTime,
+          },
+        },
+        events: exported(at),
+      },
+      confirmedReader,
+    )
+    expect(creation.summary).toBe(
+      [
+        'stop: subscribers ["subscriber-1"]: the creation time of this subscriber changed',
+        changed,
+        '',
+      ].join('\n'),
+    )
+    // A confirmation sets confirmed_at and updated_at to the time of its own event, and no other.
+    const pending = {
+      subscribers: { 'subscriber-1': { status: 'pending', email: 'reader@example.test' } },
+      consents: { 'consent-1': { subscriber: 'subscriber-1' } },
+      events: { 'event-1': confirmedReader.events['event-1'] },
+    } as const satisfies PrivacyDatabase
+    const elsewhen = await reconcile(
+      {
+        ...pending,
+        subscribers: {
+          'subscriber-1': {
+            status: 'confirmed',
+            email: 'reader@example.test',
+            confirmedAt: at,
+            updatedAt: at,
+          },
+        },
+        events: {
+          ...pending.events,
+          'event-2': {
+            subscriber: 'subscriber-1',
+            type: 'confirmed',
+            consent: 'consent-1',
+            createdAt: '2026-11-21T09:00:00+00:00',
+          },
+        },
+      },
+      pending,
+    )
+    expect(elsewhen.summary).toBe(
+      [
+        'stop: subscribers ["subscriber-1"]: its confirmed_at changed in a way that no new event explains',
+        changed,
+        '',
+      ].join('\n'),
+    )
+    // A confirmation uses confirmation tokens only: an unsubscribe token needs an unsubscribe.
+    const use = await reconcile(
+      {
+        ...confirmedReader,
+        events: {
+          ...confirmedReader.events,
+          'event-3': {
+            subscriber: 'subscriber-1',
+            type: 'confirmed',
+            consent: 'consent-1',
+            createdAt: at,
+          },
+        },
+        tokens: {
+          'token-1': { subscriber: 'subscriber-1', purpose: 'unsubscribe', consumedAt: at },
+        },
+      },
+      confirmedReader,
+    )
+    expect(use.summary).toBe(
+      [
+        'stop: subscription_tokens ["token-1"]: no new confirmation or unsubscribe explains the use of this token',
+        "STOP: a privacy change has no matching event in the frozen source's history",
+        '',
+      ].join('\n'),
+    )
   })
 
   it('stops on a consent that kept its ID but changed in a way the application never makes', async () => {
@@ -2374,7 +2677,13 @@ describe('restore reconciliation', () => {
       {
         ...confirmedReader,
         subscribers: {
-          'subscriber-1': { status: 'unsubscribed', email: 'reader@example.test', updatedAt: at },
+          'subscriber-1': {
+            status: 'unsubscribed',
+            email: 'reader@example.test',
+            updatedAt: at,
+            confirmedAt: fixtureTime,
+            unsubscribedAt: at,
+          },
         },
         consents: {
           'consent-1': { subscriber: 'subscriber-1', withdrawnAt: at },
@@ -2417,14 +2726,83 @@ describe('restore reconciliation', () => {
         '',
       ].join('\n'),
     )
-    // A token that only the restored copy holds stops too, unless a new erasure explains it.
+    // A token that only the restored copy holds stops too, unless an erasure explains it.
     const token = await reconcile({ ...confirmedReader, tokens: {} }, confirmedReader)
     expect(token.summary).toBe(
       [
-        'stop: subscription_tokens ["token-1"]: only the restored copy holds this token, and no new erasure explains that',
+        'stop: subscription_tokens ["token-1"]: only the restored copy holds this token, and no erasure explains that',
         'STOP: the frozen source lacks privacy records that the restored copy holds',
         '',
       ].join('\n'),
+    )
+  })
+
+  it('stops when the frozen source keeps an erasure in its history but not its effect', async () => {
+    const contradicted =
+      "STOP: the frozen source's rows contradict an erasure that its history records"
+    // A damaged frozen source keeps the erasure's event and the withdrawal, but shows the row from
+    // before the erasure again, as the restored copy does. Carrying only the event and the
+    // withdrawal would record an erasure while the address survives.
+    const reappeared = await reconcile(
+      {
+        ...confirmedReader,
+        consents: erasedReader.consents,
+        events: erasedReader.events,
+        tokens: {},
+      },
+      { ...confirmedReader, tokens: {} },
+    )
+    expect(reappeared.report).toBe(
+      [
+        'only in the frozen source: subscription_events ["event-3"]',
+        'differs between the two sides: subscriber_consents ["consent-1"]',
+        reconcileVerdict,
+        '',
+      ].join('\n'),
+    )
+    expect(reappeared.summary).toBe(
+      [
+        'stop: subscribers ["subscriber-1"]: an erasure of this subscriber is in the history, but its row is not anonymized',
+        contradicted,
+        '',
+      ].join('\n'),
+    )
+    expect(reappeared.plan).toBeUndefined()
+    expect(reappeared.expected).toBeUndefined()
+    // An open consent or a token left behind contradicts the erasure as well.
+    const left = await reconcile(
+      {
+        ...erasedReader,
+        consents: confirmedReader.consents,
+        tokens: confirmedReader.tokens,
+      },
+      confirmedReader,
+    )
+    expect(left.summary).toBe(
+      [
+        'stop: subscriber_consents ["consent-1"]: an erasure of its subscriber is in the history, but this consent is open',
+        'stop: subscription_tokens ["token-1"]: an erasure of its subscriber is in the history, but the frozen source holds this token',
+        contradicted,
+        '',
+      ].join('\n'),
+    )
+    expect(left.plan).toBeUndefined()
+  })
+
+  it('deletes what the restored copy keeps of a subscriber whose erasure both sides record', async () => {
+    // Both sides hold the erasure and the anonymized row, but the restored copy kept a token. The
+    // erasure in the frozen source's history explains its deletion, though the event is not new.
+    const run = await reconcile(erasedReader, {
+      ...erasedReader,
+      tokens: confirmedReader.tokens,
+    })
+    expect(run.report).toBe(
+      ['only in the restored copy: subscription_tokens ["token-1"]', reconcileVerdict, ''].join(
+        '\n',
+      ),
+    )
+    expect(run.summary).toBe(
+      ['delete: subscription_tokens ["token-1"]', planReady(1, 0), ''].join('\n'),
     )
   })
 
@@ -2595,6 +2973,33 @@ describe('restore reconciliation', () => {
       1,
       '',
       'restore-reconcile: the source inventory records no facts; run this release of restore-inventory.sh again\n',
+    ])
+    // An inventory whose events lack the time that this release matches is from another release.
+    const withoutTimes = (lines: readonly string[]) =>
+      lines.map((line) =>
+        line.startsWith('fact|subscription_events|')
+          ? line.split('\t').slice(0, -1).join('\t')
+          : line,
+      )
+    const exportedLater: PrivacyDatabase = {
+      ...confirmedReader,
+      events: {
+        ...confirmedReader.events,
+        'event-3': { subscriber: 'subscriber-1', type: 'exported' },
+      },
+    }
+    const other = await reconcileLines({
+      inventory: {
+        'magazine-old': withoutTimes(privacyInventory('damaged', exportedLater)),
+        'magazine-new': withoutTimes(privacyInventory('restored', confirmedReader)),
+      },
+      current: { 'magazine-old': ['end'], 'magazine-new': ['end'] },
+    })
+    expect(other.report?.trimEnd().split('\n').at(-1)).toBe(reconcileVerdict)
+    expect([other.status, other.stdout, other.stderr]).toEqual([
+      1,
+      '',
+      'restore-reconcile: the source inventory lacks the facts of this release; run this release of restore-inventory.sh again\n',
     ])
     const root = await mkdtemp(path.join(tmpdir(), 'restore-reconcile-'))
     try {
