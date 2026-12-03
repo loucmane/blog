@@ -72,7 +72,7 @@
     "minimatch@>=3.0.0 <3.1.4": "3.1.4",
     "minimatch@>=5.0.0 <5.1.8": "5.1.8",
     "minimatch@>=9.0.0 <9.0.7": "9.0.7",
-    "minimatch@>=10.0.0 <11.0.1": "11.0.3",
+    "minimatch@>=10.0.0 <11.0.8": "11.0.10",
     "nanoid@>=3.0.0 <3.3.18": "3.3.18",
     "next@16.4.5>postcss": "8.5.23",
     "next@16.4.5>sharp": "0.35.5",
@@ -293,8 +293,8 @@
   "packageScriptsSha256": "59ace8ff4914ab0881d2127559ecebd68ddc28968e08e46555481b536cd8069e",
   "dependencyDeclarationsSha256": "d514fc4ece2fe9e116c643f40b59411c4d4687a26b05c0b35441c24d5dbfc152",
   "packageManifestSemanticsSha256": "95cb3c54f6ac689fe004fffac54f507997554b5637bb6bb023b3cab623497dfb",
-  "lockfileSha256": "3779bfe66cf267b47628f44a4656ca828379dc881cfd52385fd0e62d88ec4004",
-  "workspaceFileSha256": "d56a72eb830aa45b412d29bdb780f878ab6a899e627b457bba139114b4560b5f",
+  "lockfileSha256": "d78362e192fe438d4162345a6b549e1e8a269884bf66b1c301b6dc87e4dff55b",
+  "workspaceFileSha256": "6c986f72040aa4b6885bc7e52265b0a9f2fb0cc6aa06ee3494271d770efda0e3",
   "actions": {
     "actions/checkout": {
       "release": "v7.0.0",
