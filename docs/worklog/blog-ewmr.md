@@ -75,3 +75,14 @@ bead: blog-ewmr
 
   So the eleven-request check shows `429` on the last line exactly when the proxy replaces `X-Real-IP`.
 - **Tests:** docs tests passed 29 on one worker. Docs only, so no other gate applies.
+
+## 2026-12-05 — review round 1 fix (coordinator)
+
+The Codex review of `398f3f3` (blog-mcnj) said HOLD on two P2s, both fixed in `container.md`:
+
+- **A shared bucket could pass the check.** The second-network test could run after a shared bucket expired, and an earlier-used bucket was accepted. Eleven `400`s also happen when the proxy sends no usable address.
+  - Pass is now exactly ten `400`s, then the application's `429` with a `Retry-After` value.
+  - Part two sends one request from a different public network while that window is still running, and must get `400`.
+  - The page lists the failing and inconclusive outcomes, including a `429` without `Retry-After`, which comes from something other than the application.
+- **Remote proxy:** when the proxy runs on another host, the application's port must accept connections only from that proxy, because a direct client can name any address.
+- **Tests:** the docs tests passed 29, and the shell blocks parse under bash.
