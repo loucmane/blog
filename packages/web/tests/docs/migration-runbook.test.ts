@@ -1730,6 +1730,8 @@ interface OutboxFixture {
   readonly consent?: string
   /** The subscriber that its payload names; `subscriber` when left out, as the application does. */
   readonly payloadSubscriber?: string
+  /** Its delivery state; `pending` when left out, as the application queues it. */
+  readonly status?: 'pending' | 'completed' | 'failed' | 'dead_letter'
 }
 
 /**
@@ -1759,7 +1761,7 @@ interface FixtureRow {
 
 const fixtureTime = '2026-11-01T10:00:00+00:00'
 const fixtureColumns: Readonly<Record<string, readonly string[]>> = {
-  outbox_events: ['aggregate_id|text', 'id|text', 'payload|jsonb', 'type|text'],
+  outbox_events: ['aggregate_id|text', 'id|text', 'payload|jsonb', 'status|text', 'type|text'],
   subscriber_consents: [
     'consent_text_version|text',
     'granted_at|timestamp with time zone',
@@ -1977,6 +1979,7 @@ function fixtureRows(database: PrivacyDatabase): FixtureRow[] {
         type: event.type,
         aggregate_id: event.subscriber,
         payload: { consentId: event.consent, subscriberId: payloadSubscriber },
+        status: event.status ?? 'pending',
       }
       return {
         table: 'outbox_events',
@@ -2636,13 +2639,18 @@ describe('restore reconciliation', () => {
       'stops',
       'summary.txt',
       'wanted.values',
+      'watched',
+      'watched.values',
     ])
+    // The plan reads the email in full, with its planned rows, so it watches none.
+    expect(run.files.watched).toBe('')
     // The restored copy holds no row of the new reader: the apply checks that it still has none.
     // The first reader's records are not planned, so the apply does not check them.
     expect(run.files['reads.values']).toBe(
       `  (1, 'subscribers', 'id', '["subscriber-2"]', '["subscriber-2"]', NULL);\n`,
     )
-    // The read of the planned rows wants each of them, the confirmation email included.
+    // The read of the planned rows wants each of them, the confirmation email included, and
+    // watches no row.
     expect(run.files['current.sql']).toContain(
       [
         'WITH wanted (table_name, row_key, action) AS (',
@@ -2652,6 +2660,8 @@ describe('restore reconciliation', () => {
         `    ('subscription_events', '["event-4"]', 'insert'),`,
         `    ('subscription_tokens', '["token-3"]', 'insert'),`,
         `    ('outbox_events', '["outbox-1"]', 'insert')`,
+        '), watched (table_name, row_key) AS (',
+        '  SELECT NULL::text, NULL::text WHERE false',
         '), found AS (',
       ].join('\n'),
     )
@@ -4370,11 +4380,16 @@ describe('restore reconciliation', () => {
       'stops',
       'summary.txt',
       'wanted.values',
+      'watched',
+      'watched.values',
     ])
     expect(check.files.planned).toBe('')
     expect(check.files['wanted.values']).toBe(
       '  SELECT NULL::text, NULL::text, NULL::text WHERE false\n',
     )
+    // The unsubscribe queues no confirmation email, so the check watches none.
+    expect(check.files.watched).toBe('')
+    expect(check.files['watched.values']).toBe('  SELECT NULL::text, NULL::text WHERE false\n')
     // The restored copy changed after the inventory, as an apply or the checks of step 9 change
     // it. The check never reads it, so it still passes.
     const applied = await reconcile(unsubscribed, confirmedReader, {
@@ -4448,6 +4463,79 @@ describe('restore reconciliation', () => {
     for (const run of [check, applied, reopened, unexplained, complete, lost]) {
       expect(shown(run)).not.toContain('reader@example.test')
       expect(shown(run)).not.toContain(hexadecimal('reader@example.test'))
+    }
+  })
+
+  it('keeps both databases closed on a reopen check when a confirmation email that the plan selected changed or went, and reads only its fingerprint', async () => {
+    const passed =
+      'Reopen check passed: the frozen source holds the privacy records that the replay cleared\n'
+    // A new reader asked to subscribe after the snapshot, and the request queued its confirmation
+    // email, which the plan selects by the inventory's facts and carries with the reader's consent.
+    const queued = {
+      type: 'email.subscription-confirm',
+      subscriber: 'subscriber-2',
+      consent: 'consent-2',
+    } as const satisfies OutboxFixture
+    const arrived = (outbox: Readonly<Record<string, OutboxFixture>>): PrivacyDatabase => ({
+      ...confirmedReader,
+      subscribers: {
+        ...confirmedReader.subscribers,
+        'subscriber-2': { status: 'pending', email: 'new-reader@example.test' },
+      },
+      consents: { ...confirmedReader.consents, 'consent-2': { subscriber: 'subscriber-2' } },
+      events: {
+        ...confirmedReader.events,
+        'event-4': {
+          subscriber: 'subscriber-2',
+          type: 'confirmation-requested',
+          consent: 'consent-2',
+        },
+      },
+      outbox,
+    })
+    const inventoried = arrived({ 'outbox-1': queued })
+    // The frozen source as the inventory read it: the check passes. It plans nothing, so its read
+    // of the frozen source wants no row, and it watches the email: the read gives its fingerprint
+    // alone, with those of the privacy records, never the row itself.
+    const check = await reconcile(inventoried, confirmedReader, { check: true })
+    expect(check.summary).toBe(passed)
+    expect(check.files.planned).toBe('')
+    expect(check.files.watched).toBe('outbox_events\t["outbox-1"]\n')
+    expect(check.files['current.sql']).toContain(
+      [
+        'WITH wanted (table_name, row_key, action) AS (',
+        '  SELECT NULL::text, NULL::text, NULL::text WHERE false',
+        '), watched (table_name, row_key) AS (',
+        '  VALUES',
+        `    ('outbox_events', '["outbox-1"]')`,
+        '), found AS (',
+      ].join('\n'),
+    )
+    expect(check.reads).toEqual(['magazine-new', 'magazine-old', 'magazine-old.current'])
+
+    // After the plan, a writer that the lockout missed sends the email, so that its delivery state
+    // changes, or deletes it. The four subscriber tables stay as the inventory read them. A plan on
+    // the same inventory keeps both databases closed, and so does the check.
+    const stopped = [
+      'stop: outbox_events ["outbox-1"]: not as the inventory read it in the frozen source',
+      `${closed}the frozen source changed after the inventory`,
+      '',
+    ].join('\n')
+    for (const frozen of [
+      arrived({ 'outbox-1': { ...queued, status: 'completed' } }),
+      arrived({}),
+    ]) {
+      const [planned, checked] = await Promise.all([
+        reconcile(inventoried, confirmedReader, { frozen }),
+        reconcile(inventoried, confirmedReader, { frozen, check: true }),
+      ])
+      expect(planned.summary).toBe(stopped)
+      expect(planned.plan).toBeUndefined()
+      expect(checked.summary).toBe(stopped)
+      for (const run of [planned, checked]) {
+        expect(shown(run)).not.toContain('new-reader@example.test')
+        expect(shown(run)).not.toContain(hexadecimal('new-reader@example.test'))
+      }
     }
   })
 
@@ -4694,8 +4782,13 @@ describe('restore reconciliation', () => {
       expect(reference.summary).toMatch(/^(?:Plan ready|STOP)/m)
       expect(comparable(other)).toEqual(comparable(reference))
     }
-    // The reopen check decides the same as well, whether it passes or stops.
-    for (const now of [{}, { frozen: { ...frozen, tokens: {} } }]) {
+    // The reopen check decides the same as well, whether it passes or stops, on a privacy record
+    // or on the confirmation email that it watches.
+    for (const now of [
+      {},
+      { frozen: { ...frozen, tokens: {} } },
+      { frozen: { ...frozen, outbox: {} } },
+    ]) {
       const [reference, other] = await Promise.all([
         reconcile(frozen, restored, { ...now, check: true }),
         reconcile(frozen, restored, { ...now, check: true, awk }),

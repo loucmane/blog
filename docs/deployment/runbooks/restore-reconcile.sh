@@ -56,14 +56,16 @@
 #
 # Its inventory run is the one that the last plan read, or the last one when no plan ran; its
 # verdict must be RECONCILE or complete. The check decides as the plan does, from that run's files.
-# Then it reads the frozen source alone: the fingerprint of every row of its subscriber tables,
-# never a row itself. It reads nothing of the restored copy, which a plan's apply or the checks of
-# step 9 may have changed since, and it plans nothing. Its summary.txt ends with
+# Then it reads the frozen source alone: the fingerprint of every row of its subscriber tables, and
+# of each confirmation email that a plan on that run would carry, never a row itself. It reads
+# nothing of the restored copy, which a plan's apply or the checks of step 9 may have changed since,
+# and it plans nothing. Its summary.txt ends with
 #
 #   Reopen check passed: the frozen source holds the privacy records that the replay cleared
 #
 # when the replay explained every subscriber record of that run and the frozen source still holds
-# exactly the privacy records that the run read, or with a STOP line, as above.
+# exactly the privacy records that the run read, and each of those emails as the run read it, or
+# with a STOP line, as above.
 #
 # The rules follow what the application does (docs/worklog/blog-0046.9.md, Design). A "new" event
 # is one that the frozen source has and the restored copy lacks, by its ID. For each subscriber the
@@ -112,7 +114,8 @@
 #   outbox_events         a new confirmation email whose consent the plan inserts travels with it,
 #                         when its aggregate_id and the subscriber that its payload names are that
 #                         consent's subscriber. It travels only as the inventory read it: its
-#                         fingerprint must still be the inventory's when the plan reads it again.
+#                         fingerprint must still be the inventory's when the plan reads it again,
+#                         and when the reopen check does.
 # Anything else stops, and one stop stops the whole plan, so that no privacy record is left behind.
 set -euo pipefail
 umask 077
@@ -200,9 +203,9 @@ reason() {
 # a privacy record that one side holds against the application's rules, and nothing tells which
 # side; 5 stops before the replay, and 7 skips the replay of its subscribers, so neither can clear
 # the frozen source; 8 shows that the frozen source no longer holds the records that the replay
-# cleared, or the confirmation email that the plan selected by its facts, so only a new inventory
-# and its replay can clear it. Reason 4 comes only after the replay has explained every difference,
-# and after the second read, the run's last, has found every privacy record of the frozen source as
+# cleared, or a confirmation email that a plan selects by its facts, so only a new inventory and its
+# replay can clear it. Reason 4 comes only after the replay has explained every difference, and
+# after the second read, the run's last, has found every privacy record of the frozen source as
 # the inventory read it. The reopen check never reads the restored copy, so it never gives reason 4.
 stopped() {
   reasons=''
@@ -805,13 +808,21 @@ if [ -s stops ]; then
 fi
 if [ "$mode" = check ]; then
   # The reopen check carries nothing. So it reads no row that a plan would carry: of the frozen
-  # source only the fingerprint of each privacy record, and nothing of the restored copy.
+  # source only fingerprints, of each privacy record and of each confirmation email that a plan
+  # would carry, and nothing of the restored copy. A plan selects such an email by the inventory's
+  # facts, so the check watches it, "<table>\t<key>": the frozen source must still hold it as the
+  # inventory read it, as the plan's own read requires.
   : > planned
+  awk -F'\t' -v OFS='\t' '$1 == "plan" && $4 == "outbox_events" { print $4, $5 }' decisions |
+    LC_ALL=C sort > watched
 else
   awk -F'\t' -v OFS='\t' '$1 == "plan" { print $2, $3, $4, $5 }' decisions | LC_ALL=C sort > planned
   if [ ! -s planned ]; then
     refuse 'the inventory lists no subscriber record to plan'
   fi
+  # The plan reads the confirmation emails that it carries in full, with its planned rows, so it
+  # watches none.
+  : > watched
   # What the replay read in the restored copy for the subscribers whose records the plan changes,
   # "<table>\t<key>\t<subscriber>\t<fingerprint>", which the apply checks under its lock.
   awk -F'\t' -v OFS='\t' '$1 == "read" { print $2, $3, $4, $5 }' decisions | LC_ALL=C sort -u > reads
@@ -830,13 +841,17 @@ fi
 # statement that writes it into the restored copy. The statement reads the row from the plan's own
 # table, so its text holds no row. On the frozen source it also reads the table, key and
 # fingerprint of every other row of the subscriber tables: the replay cleared the privacy records
-# that the inventory read there, so the frozen source must still hold exactly those. The wanted rows
-# are SQL literals: a key's single quotes are doubled. Without a planned row, as in the reopen
-# check, no row is wanted, and the read gives the fingerprints of the frozen source's privacy records
-# alone.
+# that the inventory read there, so the frozen source must still hold exactly those. It reads the
+# same of each watched row, which only the reopen check has. The wanted and watched rows are SQL
+# literals: a key's single quotes are doubled. Without a planned row, as in the reopen check, no row
+# is wanted, and the read gives fingerprints alone: of the frozen source's privacy records, and of
+# the confirmation emails that a plan would carry.
 awk -F'\t' -v q="'" '
   { key = $4; gsub(q, q q, key); values = values separator "    (" q $3 q ", " q key q ", " q $2 q ")"; separator = ",\n" }
   END { print (values == "" ? "  SELECT NULL::text, NULL::text, NULL::text WHERE false" : "  VALUES\n" values) }' planned > wanted.values
+awk -F'\t' -v q="'" '
+  { key = $2; gsub(q, q q, key); values = values separator "    (" q $1 q ", " q key q ")"; separator = ",\n" }
+  END { print (values == "" ? "  SELECT NULL::text, NULL::text WHERE false" : "  VALUES\n" values) }' watched > watched.values
 {
   cat <<'SQL'
 -- restore-reconcile: current rows
@@ -846,6 +861,8 @@ SET LOCAL DateStyle = 'ISO, YMD';
 WITH wanted (table_name, row_key, action) AS (
 SQL
   cat wanted.values
+  echo '), watched (table_name, row_key) AS ('
+  cat watched.values
   cat <<'SQL'
 ), found AS (
   SELECT w.table_name, w.row_key, w.action, 'id' AS key_column, to_jsonb(t) AS content
@@ -868,7 +885,8 @@ SQL
     FROM wanted AS w JOIN public.outbox_events AS t ON t.id = (w.row_key::json ->> 0)
    WHERE w.table_name = 'outbox_events'
 ), held AS (
-  -- Every row of the subscriber tables, keyed as the inventory keys it.
+  -- Every row of the subscriber tables, keyed as the inventory keys it, and each watched row that
+  -- the frozen source holds, under the inventory's key.
   SELECT 'subscribers' AS table_name, json_build_array(t.id)::text AS row_key, to_jsonb(t) AS content
     FROM public.subscribers AS t
   UNION ALL
@@ -880,6 +898,10 @@ SQL
   UNION ALL
   SELECT 'subscription_tokens', json_build_array(t.token_hash)::text, to_jsonb(t)
     FROM public.subscription_tokens AS t
+  UNION ALL
+  SELECT w.table_name, w.row_key, to_jsonb(t)
+    FROM watched AS w JOIN public.outbox_events AS t ON t.id = (w.row_key::json ->> 0)
+   WHERE w.table_name = 'outbox_events'
 )
 SELECT f.table_name || chr(9) || f.row_key || chr(9)
        || encode(sha256(convert_to(f.content::text, 'UTF8')), 'hex')
@@ -902,7 +924,8 @@ SELECT f.table_name || chr(9) || f.row_key || chr(9)
         WHERE a.attrelid = to_regclass('public.' || f.table_name) AND a.attnum > 0
           AND NOT a.attisdropped AND a.attname <> f.key_column) AS listed
 UNION ALL
--- On the frozen source, every other row of the subscriber tables, with its fingerprint only.
+-- On the frozen source, every other row of the subscriber tables, and each watched row, with its
+-- fingerprint only.
 SELECT h.table_name || chr(9) || h.row_key || chr(9)
        || encode(sha256(convert_to(h.content::text, 'UTF8')), 'hex')
   FROM held AS h
@@ -952,11 +975,13 @@ done
 # is deleted, absent from the restored copy when it is inserted, and on each side with the
 # fingerprint that the inventory read there, a confirmation email's from its facts. It checks every
 # privacy record of the frozen source as well: each that the inventory read must still be there
-# with the same fingerprint, and no other. A difference on the frozen source stops with reason 8,
-# which keeps both databases closed: the replay cleared the records that the inventory read, and a
-# confirmation email selected by its facts, not the ones that the frozen source now holds. A
-# difference on the restored copy alone stops with reason 4. Then writes the plan's expected
-# fingerprints, the rows it carries as \bind parameters, and its statements, in the planned order.
+# with the same fingerprint, and no other. Each watched confirmation email must still be there with
+# the fingerprint of its facts, as a planned one must. A difference on the frozen source stops with
+# reason 8, which keeps both databases closed: the replay cleared the records that the inventory
+# read, and a confirmation email selected by its facts, not the ones that the frozen source now
+# holds. A difference on the restored copy alone stops with reason 4. Then writes the plan's
+# expected fingerprints, the rows it carries as \bind parameters, and its statements, in the
+# planned order.
 : > contents.sql
 awk -F'\t' -v OFS='\t' -v q="'" -v tables="$subscriber_tables" '
   function quoted(text) { gsub(q, q q, text); return q text q }
@@ -975,6 +1000,7 @@ awk -F'\t' -v OFS='\t' -v q="'" -v tables="$subscriber_tables" '
     next
   }
   FILENAME == ARGV[5] { now["R", $1, $2] = $3; next }
+  FILENAME == ARGV[6] { watched[$1, $2] = 1; next }
   END {
     # Every privacy record of the frozen source, as the inventory read it, and no other.
     for (joined in inventoried) {
@@ -986,6 +1012,12 @@ awk -F'\t' -v OFS='\t' -v q="'" -v tables="$subscriber_tables" '
     for (joined in now) {
       split(joined, parts, SUBSEP)
       if (parts[1] == "F" && (parts[2] in privacy) && !(joined in inventoried)) drifted(8, parts[2], parts[3])
+    }
+    # Each watched confirmation email, on the frozen source as the inventory read it.
+    for (joined in watched) {
+      split(joined, parts, SUBSEP)
+      t = parts[1]; k = parts[2]
+      if (!(("F", t, k) in now) || now["F", t, k] != inventoried["F", t, k]) drifted(8, t, k)
     }
     for (n = 1; n <= count; n++) {
       t = table[n]; k = key[n]
@@ -1018,12 +1050,13 @@ awk -F'\t' -v OFS='\t' -v q="'" -v tables="$subscriber_tables" '
       }
       print line > "statements.sql"
     }
-  }' planned source.records restored.records source.current "$restored_current" > stops
+  }' planned source.records restored.records source.current "$restored_current" watched > stops
 if [ -s stops ]; then
   stopped stops
 fi
 # The reopen check passes: the replay cleared the privacy records that the inventory read on the
-# frozen source, and its read, the run's last, found exactly those there.
+# frozen source, and its read, the run's last, found exactly those there, and each confirmation
+# email that a plan would carry as the inventory read it.
 if [ "$mode" = check ]; then
   echo 'Reopen check passed: the frozen source holds the privacy records that the replay cleared' > summary.partial
   mv summary.partial summary.txt

@@ -1301,11 +1301,16 @@ describe('restore reconciliation on PostgreSQL 18', () => {
   }, 180_000)
 
   it('keeps both databases closed when the frozen source changes while the plan reads the restored copy, and lets it reopen only on a check that passes', async () => {
+    const passedSummary =
+      'Reopen check passed: the frozen source holds the privacy records that the replay cleared\n'
     const reader = await confirmedReader(readers.unsubscribes)
     snapshot()
     expect(
       await services(source, after).subscriptions.unsubscribe({ token: reader.tokens[1] }),
     ).toBe('unsubscribed')
+    // A new reader asks to subscribe after the snapshot too. The request queues a confirmation
+    // email, which the plan selects by the inventory's facts and carries with the reader's consent.
+    const arrives = await subscribe(after, readers.arrives)
     const listed = await inventory()
     expect(listed.stdout.trimEnd().split('\n').at(-1)).toBe(
       'RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh',
@@ -1390,23 +1395,104 @@ describe('restore reconciliation on PostgreSQL 18', () => {
     const passed = await reopenCheck(inventoryRun)
     expect(passed.status).toBe(0)
     const passedFiles = await runFiles(runDirectory(passed))
-    expect(passedFiles['summary.txt']).toBe(
-      'Reopen check passed: the frozen source holds the privacy records that the replay cleared\n',
-    )
+    expect(passedFiles['summary.txt']).toBe(passedSummary)
     expect(Object.keys(passedFiles)).not.toContain('plan.sql')
     expect(Object.keys(passedFiles)).not.toContain('restored.current')
+    // The check watched the new reader's confirmation email, and read its fingerprint alone.
+    const queued = await source.query<{
+      id: string
+      status: string
+      attempts: number
+      updated_at: Date
+    }>(
+      "SELECT id, status, attempts, updated_at FROM outbox_events WHERE type = 'email.subscription-confirm' AND aggregate_id = $1",
+      [arrives],
+    )
+    const email = queued.rows[0]
+    const emailId = email?.id ?? ''
+    expect(email?.status).toBe('pending')
+    expect(passedFiles.watched).toBe(`outbox_events\t["${emailId}"]\n`)
     expect(await subscriberRows(restored)).toEqual(rows)
-    const shown = [listed, raced, refused, replanned, passed]
+
+    // After the plan, a writer that the lockout missed sends that email on the frozen source: its
+    // delivery state changes, and the four subscriber tables stay as the inventory read them. A
+    // plan on the same inventory keeps both databases closed on the email, and so does the reopen
+    // check, which compares the email's fingerprint with the inventory's in its one read of the
+    // frozen source. Before fix round 6 the check passed here.
+    const emailChanged = `stop: outbox_events ["${emailId}"]: not as the inventory read it in the frozen source`
+    const sourceClosed = [
+      emailChanged,
+      'STOP, keep both databases closed: the frozen source changed after the inventory',
+      '',
+    ].join('\n')
+    const sourceRows = await subscriberRows(source)
+    await source.query(
+      "UPDATE outbox_events SET status = 'completed', attempts = 1, updated_at = $2 WHERE id = $1",
+      [emailId, new Date(Date.parse(after) + 60_000)],
+    )
+    expect(await subscriberRows(source)).toEqual(sourceRows)
+    const sentPlan = await reconcile(inventoryRun)
+    const sentPlanFiles = await runFiles(runDirectory(sentPlan))
+    expect(sentPlanFiles['summary.txt']).toBe(
+      [
+        ...[
+          emailChanged,
+          `stop: subscribers ["${reader.id}"]: not as the inventory read it in the restored copy`,
+        ].sort(),
+        'STOP, keep both databases closed: the restored copy changed after the inventory; the frozen source changed after the inventory',
+        '',
+      ].join('\n'),
+    )
+    expect(Object.keys(sentPlanFiles)).not.toContain('plan.sql')
+    const sent = await reopenCheck(inventoryRun)
+    expect(sent.status).toBe(0)
+    const sentFiles = await runFiles(runDirectory(sent))
+    expect(sentFiles['summary.txt']).toBe(sourceClosed)
+
+    // With the email as the inventory read it again, the check passes. Deleted, the email stops
+    // the check as well.
+    await source.query(
+      'UPDATE outbox_events SET status = $2, attempts = $3, updated_at = $4 WHERE id = $1',
+      [emailId, email?.status, email?.attempts, email?.updated_at],
+    )
+    const restoredEmail = await reopenCheck(inventoryRun)
+    const restoredEmailFiles = await runFiles(runDirectory(restoredEmail))
+    expect(restoredEmailFiles['summary.txt']).toBe(passedSummary)
+    await source.query('DELETE FROM outbox_events WHERE id = $1', [emailId])
+    expect(await subscriberRows(source)).toEqual(sourceRows)
+    const deleted = await reopenCheck(inventoryRun)
+    expect(deleted.status).toBe(0)
+    const deletedFiles = await runFiles(runDirectory(deleted))
+    expect(deletedFiles['summary.txt']).toBe(sourceClosed)
+    expect(await subscriberRows(restored)).toEqual(rows)
+
+    const shown = [
+      listed,
+      raced,
+      refused,
+      replanned,
+      passed,
+      sentPlan,
+      sent,
+      restoredEmail,
+      deleted,
+    ]
       .flatMap((run) => [run.stdout, run.stderr])
       .concat(
         Object.values(racedFiles),
         Object.values(refusedFiles),
         Object.values(passedFiles),
+        Object.values(sentPlanFiles),
+        Object.values(sentFiles),
+        Object.values(restoredEmailFiles),
+        Object.values(deletedFiles),
         Object.values(await runFiles(runDirectory(listed))),
       )
       .join('\n')
-    expect(shown).not.toContain(readers.unsubscribes)
-    expect(shown).not.toContain(hexadecimal(readers.unsubscribes))
+    for (const secret of [readers.unsubscribes, readers.arrives]) {
+      expect(shown).not.toContain(secret)
+      expect(shown).not.toContain(hexadecimal(secret))
+    }
     for (const secret of reader.tokens) expect(shown).not.toContain(secret)
   }, 180_000)
 
