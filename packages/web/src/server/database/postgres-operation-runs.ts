@@ -54,16 +54,17 @@ const insertRun = `INSERT INTO operation_runs
   (kind, outcome, failure_reason, started_at, finished_at, rpo_ms, rto_ms)
 VALUES ($1, $2, $3, $4, $5, $6, $7)`
 
-// The latest run of each kind, by when it finished; of runs that finished together, the one
-// recorded later. Each branch reads one entry of operation_runs_latest_idx. Both statements go in
-// one simple-protocol message, so they share an implicit transaction: SET LOCAL limits this read
-// alone, and the read costs one round trip.
+// The latest run of each kind: the one recorded last. The identity column `id` numbers runs in
+// the order the database inserts them, whatever times a caller gives a run, so a run dated by a
+// clock that ran ahead never hides a run recorded after it. The primary key's index serves that
+// order. Both statements go in one simple-protocol message, so they share an implicit
+// transaction: SET LOCAL limits this read alone, and the read costs one round trip.
 const latestRuns = `SET LOCAL statement_timeout = '${latestRunsStatementTimeoutMs}ms';
 (SELECT kind, outcome, failure_reason, started_at, finished_at, rpo_ms, rto_ms
-  FROM operation_runs WHERE kind = 'backup' ORDER BY finished_at DESC, id DESC LIMIT 1)
+  FROM operation_runs WHERE kind = 'backup' ORDER BY id DESC LIMIT 1)
 UNION ALL
 (SELECT kind, outcome, failure_reason, started_at, finished_at, rpo_ms, rto_ms
-  FROM operation_runs WHERE kind = 'restore-drill' ORDER BY finished_at DESC, id DESC LIMIT 1)`
+  FROM operation_runs WHERE kind = 'restore-drill' ORDER BY id DESC LIMIT 1)`
 
 /** Why a read gave up: named as the reason of an `AbortSignal.timeout` signal is. */
 function readTimedOut(): DOMException {
@@ -217,10 +218,10 @@ export class PostgresOperationRunStore implements OperationRunStore {
   constructor(private readonly pool: OperationRunPool) {}
 
   /**
-   * The latest run of each kind, read in one statement on one pooled connection, within
-   * `latestRunsTimeoutMs` and while `signal` has not aborted. Past that it rejects with a
-   * `TimeoutError` or the abort reason. The connection comes through the pool's one shared
-   * request (`pooledConnection`).
+   * The latest run of each kind, the one recorded last, read in one statement on one pooled
+   * connection, within `latestRunsTimeoutMs` and while `signal` has not aborted. Past that it
+   * rejects with a `TimeoutError` or the abort reason. The connection comes through the pool's one
+   * shared request (`pooledConnection`).
    */
   async latest(signal?: AbortSignal): Promise<LatestOperationRuns> {
     const deadline = new AbortController()

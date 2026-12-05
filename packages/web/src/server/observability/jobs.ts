@@ -380,7 +380,8 @@ type OwnerBackupFinding = BackupFinding | Extract<HealthReason, 'unavailable'>
 export interface OwnerRecoveryCheck {
   /**
    * Milliseconds since the last backup started or the last drill finished, as the health check
-   * reports it (`runAgeMs`); null when none was recorded or it is unreadable.
+   * reports it (`runAgeMs`); null when none was recorded, it is unreadable, or that time is too far
+   * ahead of the site's clock for its age to be known.
    */
   readonly ageMs: number | null
   /** What is wrong, as the health check reports it; null when nothing is. */
@@ -451,6 +452,7 @@ function measurement(
 }
 
 const backupSteps: Readonly<Record<OwnerBackupFinding, string>> = {
+  clock_ahead: `Ask your maintainer to check the clock of the machine that runs the backups, then take a new backup, as ${recoveryRunbook} describes.`,
   last_run_failed: `Ask your maintainer to find out why the backup failed and run it again, as ${recoveryRunbook} describes.`,
   never_run: `Ask your maintainer to set up the daily backup that ${recoveryRunbook} describes.`,
   // Its age counts from its start, so a stale backup may have finished within the target.
@@ -459,6 +461,7 @@ const backupSteps: Readonly<Record<OwnerBackupFinding, string>> = {
 }
 
 const drillSteps: Readonly<Record<OwnerRecoveryFinding, string>> = {
+  clock_ahead: `Ask your maintainer to check the clock of the machine that runs the restore drill, then run the drill again, as ${recoveryRunbook} describes.`,
   last_run_failed: `Ask your maintainer to fix what the drill found and run it again, as “Responding To A Failed Drill” in ${recoveryRunbook} describes.`,
   never_run: `Ask your maintainer to run the restore drill that ${recoveryRunbook} describes.`,
   stale: `Ask your maintainer to run this month’s restore drill, as ${recoveryRunbook} describes.`,
@@ -478,6 +481,10 @@ function backupSummary(
   }
   // A backup saves the site as it was just after it started, so its age counts from its start.
   const started = formatTime(run.startedAt)
+  if (finding === 'clock_ahead') {
+    // Its finish is the latest time it carries, and the one that runs ahead.
+    return `The last backup worked, but its record says it finished at ${formatTime(run.finishedAt)}, which is later than now. The site cannot tell how old it is.`
+  }
   if (finding === 'stale') {
     return `The last backup started at ${started} and worked, but that is more than ${count(recoveryPointHours, 'hour')} ago.`
   }
@@ -493,6 +500,9 @@ function drillSummary(run: OperationRun | null, finding: OwnerRecoveryFinding | 
     return `The last restore drill did not work. It stopped at ${at}.`
   if (finding === 'targets_missed') {
     return `The last restore drill finished at ${at} but missed a recovery target.`
+  }
+  if (finding === 'clock_ahead') {
+    return `The last restore drill worked, but its record says it finished at ${at}, which is later than now. The site cannot tell how long ago it ran.`
   }
   if (finding === 'stale') {
     return `The last restore drill finished at ${at} and worked, but that is more than ${count(drillCadenceDays, 'day')} ago.`
