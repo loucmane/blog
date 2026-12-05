@@ -25,17 +25,31 @@ function driverError() {
   )
 }
 
+/** PostgreSQL's refusal of a table the role holds no privilege on. */
+function permissionDenied() {
+  return Object.assign(new Error('permission denied for table articles'), { code: '42501' })
+}
+
 /**
- * A PostgreSQL runtime whose pool refuses every statement that `refused` accepts, and answers the
- * backup and restore-drill read with `runs`, as pg answers that two-statement read.
+ * A PostgreSQL runtime whose pool refuses every statement that `refused` accepts with the error
+ * `refusal` makes. It answers the database probe's read of the publication version and one article,
+ * and the backup and restore-drill read with `runs`, as pg answers those messages: one result per
+ * statement.
  */
 function postgresRuntime(
   refused: (text: string) => boolean,
   runs: readonly Record<string, unknown>[] = [],
+  refusal: () => Error = driverError,
 ) {
   const query = vi.fn(async (text: string) => {
-    if (refused(text)) throw driverError()
-    if (text.includes('content_publication_state')) return { rowCount: 1, rows: [{ version: '1' }] }
+    if (refused(text)) throw refusal()
+    if (text.includes('content_publication_state')) {
+      return [
+        { command: 'SET', rowCount: null, rows: [] },
+        { command: 'SELECT', rowCount: 1, rows: [{ version: '1' }] },
+        { command: 'SELECT', rowCount: 0, rows: [] },
+      ]
+    }
     if (text.includes('article_search_documents')) {
       return { rowCount: 1, rows: [{ article_id: null, total: 0 }] }
     }
@@ -182,6 +196,68 @@ describe('GET /api/health', () => {
       expect(failure.correlationId).toBe(report.correlationId)
       expect(JSON.stringify(failure)).not.toContain('hunter2')
     }
+  })
+
+  it('answers 503 when the site’s role reads the publication version but not articles, so no reader page loads', async () => {
+    const lines = consoleLines()
+    selectedRuntime.mockReturnValue(
+      postgresRuntime((text) => /\bFROM articles\b/.test(text), [], permissionDenied),
+    )
+
+    const response = await GET(healthRequest())
+
+    // The image's health check takes only a successful answer as healthy.
+    expect(response.ok).toBe(false)
+    expect(response.status).toBe(503)
+    const body = await response.text()
+    expect(body).not.toMatch(/permission|42501|articles/)
+    expect(JSON.parse(body)).toMatchObject({
+      checks: {
+        database: { reason: 'unavailable', status: 'down' },
+        jobQueue: { reason: 'unavailable', status: 'down' },
+        search: { status: 'up' },
+      },
+      status: 'down',
+    })
+    expect(lines).toContainEqual(
+      expect.objectContaining({
+        check: 'database',
+        error: expect.objectContaining({ code: '42501' }),
+        message: 'health.check.failed',
+      }),
+    )
+  })
+
+  it('answers 200 and degraded for a backup and drill dated ahead of the site’s clock', async () => {
+    consoleLines()
+    const finished = new Date(Date.now() + 365 * 24 * 60 * 60 * 1_000)
+    const ahead = {
+      failure_reason: null,
+      finished_at: finished,
+      outcome: 'succeeded',
+      started_at: new Date(finished.valueOf() - 60_000),
+    }
+    selectedRuntime.mockReturnValue(
+      postgresRuntime(
+        () => false,
+        [
+          { ...ahead, kind: 'backup', rpo_ms: null, rto_ms: null },
+          { ...ahead, kind: 'restore-drill', rpo_ms: '7200000', rto_ms: '600000' },
+        ],
+      ),
+    )
+
+    const response = await GET(healthRequest())
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      checks: {
+        backup: { reason: 'clock_ahead', status: 'degraded' },
+        database: { status: 'up' },
+        restoreDrill: { reason: 'clock_ahead', status: 'degraded' },
+      },
+      status: 'degraded',
+    })
   })
 
   it('answers 200 and degraded when the database works and search does not', async () => {

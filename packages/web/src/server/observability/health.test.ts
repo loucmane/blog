@@ -269,6 +269,57 @@ describe('health checks', () => {
     }
   })
 
+  it('is down when its store gives the publication version but no content, as no reader page loads', async () => {
+    const { logger, records } = capturingLogger()
+    const repository = new InMemoryContentRepository()
+    const report = () =>
+      checkHealth(healthProbesFor({ pool: null, repository }), { elapsed: () => 0, logger })
+
+    expect(await report()).toMatchObject({ checks: { database: { status: 'up' } }, status: 'ok' })
+    vi.spyOn(repository, 'transaction').mockRejectedValue(
+      Object.assign(new Error('permission denied for table articles'), { code: '42501' }),
+    )
+    const refused = await report()
+
+    expect(await repository.readPublicationVersion()).toBe(0)
+    expect(refused.status).toBe('down')
+    expect(refused.checks).toMatchObject({
+      database: { reason: 'unavailable', status: 'down' },
+      // The job queue reads articles too. It keeps its own verdict; the database's takes the site
+      // down.
+      jobQueue: { reason: 'unavailable', status: 'down' },
+    })
+    expect(records.map(({ check }) => check).sort()).toEqual(['database', 'jobQueue'])
+  })
+
+  it('is only degraded when every check but the database fails at once', async () => {
+    const { logger } = capturingLogger()
+    const refused: HealthProbe = {
+      run: () => Promise.reject(Object.assign(new Error('permission denied'), { code: '42501' })),
+    }
+
+    const report = await checkHealth(
+      probes({
+        backup: { run: async () => ({ finding: 'clock_ahead' as const }) },
+        email: { ...refused, mode: 'development' },
+        jobQueue: refused,
+        restoreDrill: { run: async () => 'targets_missed' as const },
+        search: refused,
+      }),
+      { elapsed: () => 0, logger },
+    )
+
+    expect(report.status).toBe('degraded')
+    expect(report.checks).toEqual({
+      backup: { durationMs: 0, reason: 'clock_ahead', status: 'degraded' },
+      database: { durationMs: 0, status: 'up' },
+      email: { durationMs: 0, reason: 'unavailable', status: 'down' },
+      jobQueue: { durationMs: 0, reason: 'unavailable', status: 'down' },
+      restoreDrill: { durationMs: 0, reason: 'targets_missed', status: 'degraded' },
+      search: { durationMs: 0, reason: 'unavailable', status: 'down' },
+    })
+  })
+
   it('reports a backup and drill that failed after future-dated successes, and never reports a future-dated run as up', async () => {
     const { logger, records } = capturingLogger()
     const now = new Date('2026-12-05T12:00:00.000Z')

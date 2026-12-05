@@ -11,9 +11,10 @@ import { PostgresOutboxStore } from '../database/postgres-outbox-store'
 import type { OperationRunStore } from '../operations/operation-runs'
 import { InMemoryOutboxStore } from '../outbox/in-memory-outbox-store'
 import { OwnerConfigurationError, resolveOwnerTimeZone } from '../owner/config'
-import { checkHealth, defaultHealthTimeoutMs } from './health'
+import { checkHealth, defaultHealthSlowMs, defaultHealthTimeoutMs } from './health'
 import { createLogger } from './logger'
 import {
+  databaseProbeStatementTimeoutMs,
   healthProbesFor,
   jobRecordsFor,
   operationRunsFor,
@@ -25,6 +26,35 @@ import {
 const now = new Date('2026-11-03T12:00:00.000Z')
 const minute = 60_000
 const hour = 60 * minute
+
+/**
+ * The database probe's reads, as it sends them to PostgreSQL: one message, limited by its own
+ * statement timeout, that reads the publication version and one article by primary key.
+ */
+const probeReads = [
+  `SET LOCAL statement_timeout = '${databaseProbeStatementTimeoutMs}ms';`,
+  'SELECT version FROM content_publication_state WHERE id = 1;',
+  "SELECT * FROM articles WHERE id = 'health-probe'",
+].join('\n')
+
+/** pg's answer to `probeReads`, one result per statement: the version, and no such article. */
+const probeAnswer = [
+  { command: 'SET', rowCount: null, rows: [] },
+  { command: 'SELECT', rowCount: 1, rows: [{ version: '4' }] },
+  { command: 'SELECT', rowCount: 0, rows: [] },
+]
+
+/** PostgreSQL's refusal of a table the role holds no privilege on. */
+function permissionDenied(table: string) {
+  return Object.assign(new Error(`permission denied for table ${table}`), { code: '42501' })
+}
+
+/** PostgreSQL's cancel of a statement that ran past its statement_timeout. */
+function statementCanceled() {
+  return Object.assign(new Error('canceling statement due to statement timeout'), {
+    code: '57014',
+  })
+}
 
 function silentLogger() {
   const records: Record<string, unknown>[] = []
@@ -66,9 +96,12 @@ function runRows(at: Date, ageMs: number, drill: Partial<Record<string, unknown>
 }
 
 /**
- * A pool answering the probes' reads: the publication version, an empty search, empty tables and
- * the given backup and restore-drill runs, by default a fresh one of each. The runs come as pg
- * answers the store's two-statement read, unless `readRuns` answers instead.
+ * A pool answering the probes' reads: the publication version and no article, an empty search,
+ * empty tables and the given backup and restore-drill runs, by default a fresh one of each. The
+ * runs come as pg answers the store's two-statement read, unless `readRuns` answers instead. Each
+ * connection records the statements sent on it and how it went back: `release()` gives it back to
+ * the pool and `release(true)` closes it. A statement still running on a closed connection then
+ * fails, as pg fails it.
  */
 function answeringPool(
   runs: readonly Record<string, unknown>[] = runRows(new Date(), 60_000),
@@ -77,8 +110,8 @@ function answeringPool(
     { command: 'SELECT', rowCount: runs.length, rows: runs },
   ],
 ) {
-  const query = vi.fn(async (text: string, _values?: readonly unknown[]) => {
-    if (text.includes('content_publication_state')) return { rowCount: 1, rows: [{ version: '4' }] }
+  const query = vi.fn(async (text: string, _values?: readonly unknown[]): Promise<unknown> => {
+    if (text.includes('content_publication_state')) return probeAnswer
     if (text.includes('article_search_documents')) {
       return { rowCount: 1, rows: [{ article_id: null, total: 0 }] }
     }
@@ -86,13 +119,39 @@ function answeringPool(
     return { rowCount: 0, rows: [] }
   })
   const release = vi.fn()
-  const pool = {
-    connect: vi.fn(async () => ({ query, release })),
-    options: {},
-    query,
-  } as unknown as Pool
+  const connections: ReturnType<typeof openConnection>[] = []
+  function openConnection() {
+    const statements: string[] = []
+    let close = (_reason: Error) => {}
+    const closed = new Promise<never>((_resolve, reject) => {
+      close = reject
+    })
+    closed.catch(() => undefined)
+    return {
+      query: (...statement: [text: string, values?: readonly unknown[]]) => {
+        statements.push(statement[0])
+        return Promise.race([query(...statement), closed])
+      },
+      release: vi.fn((...destroy: [destroy?: boolean]) => {
+        release(...destroy)
+        if (destroy[0]) close(new Error('Connection terminated'))
+      }),
+      statements,
+    }
+  }
+  const connect = vi.fn(async () => {
+    const connection = openConnection()
+    connections.push(connection)
+    return connection
+  })
+  const pool = { connect, options: {}, query } as unknown as Pool
   const runReads = () => query.mock.calls.filter(([text]) => text.includes('FROM operation_runs'))
-  return { pool, query, release, runReads }
+  /** The connections the database probe took: the reads of the publication version ran on them. */
+  const probeConnections = () =>
+    connections.filter(({ statements }) =>
+      statements.some((text) => text.includes('content_publication_state')),
+    )
+  return { connect, connections, pool, probeConnections, query, release, runReads }
 }
 
 afterEach(() => {
@@ -206,8 +265,8 @@ describe('observability runtime', () => {
     expect(stalled.checks.jobQueue).toMatchObject({ reason: 'backlog', status: 'degraded' })
   })
 
-  it('checks PostgreSQL with its publication version, one small search and the job queue', async () => {
-    const { pool, query, runReads } = answeringPool()
+  it('checks PostgreSQL with its publication version, one article, one small search and the job queue', async () => {
+    const { pool, probeConnections, query, runReads } = answeringPool()
     const { logger, records } = silentLogger()
 
     const report = await checkHealth(
@@ -232,9 +291,217 @@ describe('observability runtime', () => {
       ['health', 1, 0],
       ['health', 1, 0],
     ])
-    expect(query.mock.calls.map(([text]) => text)).toContain(
-      'SELECT version FROM content_publication_state WHERE id = 1',
+    // The version, then one article by primary key: at most one row, whatever the size of the
+    // table. Both go in one message on one connection, which then goes back to the pool.
+    expect(probeConnections()).toEqual([expect.objectContaining({ statements: [probeReads] })])
+    expect(probeConnections()[0]?.release).toHaveBeenCalledExactlyOnceWith()
+  })
+
+  it('reports the database down when its role reads the publication version but not articles', async () => {
+    const { pool, probeConnections, query } = answeringPool()
+    const answer = query.getMockImplementation()!
+    // PostgreSQL refuses the probe's message, whose article read the role may not make.
+    query.mockImplementation(async (text, values) => {
+      if (/\bFROM articles\b/.test(text)) throw permissionDenied('articles')
+      return answer(text, values)
+    })
+    const { logger, records } = silentLogger()
+
+    const report = await checkHealth(
+      healthProbesFor({ pool, repository: new PostgresContentRepository(pool) }),
+      { elapsed: () => 0, logger },
     )
+
+    expect(probeConnections()).toEqual([expect.objectContaining({ statements: [probeReads] })])
+    // The failed read's connection is closed, not handed to the next caller.
+    expect(probeConnections()[0]?.release).toHaveBeenCalledExactlyOnceWith(true)
+    expect(report.status).toBe('down')
+    expect(report.checks).toEqual({
+      backup: { ageMs: expect.any(Number), durationMs: 0, status: 'up' },
+      database: { durationMs: 0, reason: 'unavailable', status: 'down' },
+      email: { durationMs: 0, status: 'configured_for_development' },
+      // The job queue reads articles too and keeps its own verdict: the database's takes the site
+      // down.
+      jobQueue: { durationMs: 0, reason: 'unavailable', status: 'down' },
+      restoreDrill: { ageMs: expect.any(Number), durationMs: 0, status: 'up' },
+      search: { durationMs: 0, status: 'up' },
+    })
+    expect([...records].sort((a, b) => String(a.check).localeCompare(String(b.check)))).toEqual([
+      expect.objectContaining({
+        check: 'database',
+        error: expect.objectContaining({
+          code: '42501',
+          message: 'permission denied for table articles',
+        }),
+        message: 'health.check.failed',
+      }),
+      expect.objectContaining({ check: 'jobQueue', message: 'health.check.failed' }),
+    ])
+  })
+
+  it('has PostgreSQL end a database read stalled behind a lock before the health limit, closing its connection', async () => {
+    vi.useFakeTimers()
+    // A read that answers late is slow; one that stalls is ended before the check stops waiting.
+    expect(defaultHealthSlowMs).toBeLessThan(databaseProbeStatementTimeoutMs)
+    expect(databaseProbeStatementTimeoutMs).toBeLessThan(defaultHealthTimeoutMs)
+    const { logger, records } = silentLogger()
+    const { pool, probeConnections, query } = answeringPool()
+    const answer = query.getMockImplementation()!
+    let lockHeldMs = Number.POSITIVE_INFINITY
+    // As PostgreSQL does, the probe's reads wait for a lock another session holds for `lockHeldMs`,
+    // and are cancelled (57014) once they have run as long as their own statement_timeout allows.
+    // Without one they wait for good.
+    query.mockImplementation((text, values) => {
+      if (!text.includes('content_publication_state')) return answer(text, values)
+      const limitMs = Number(/statement_timeout = '(\d+)ms'/.exec(text)?.[1] ?? Infinity)
+      return new Promise((resolve, reject) => {
+        if (lockHeldMs < limitMs) setTimeout(() => resolve(answer(text, values)), lockHeldMs)
+        else if (limitMs < Infinity) setTimeout(() => reject(statementCanceled()), limitMs)
+      })
+    })
+    const check = () =>
+      checkHealth(healthProbesFor({ pool, repository: new PostgresContentRepository(pool) }), {
+        elapsed: () => Date.now(),
+        logger,
+      })
+
+    const stalled = check()
+    await vi.advanceTimersByTimeAsync(databaseProbeStatementTimeoutMs - 1)
+    expect(probeConnections()[0]?.release).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    // PostgreSQL ended the read half a second before the health limit, and the probe closed its
+    // connection then, so repeated checks cannot use the pool up.
+    expect(probeConnections()[0]?.release).toHaveBeenCalledExactlyOnceWith(true)
+    const report = await stalled
+
+    expect(report.status).toBe('down')
+    expect(report.checks).toMatchObject({
+      database: { durationMs: databaseProbeStatementTimeoutMs, reason: 'timeout', status: 'down' },
+      jobQueue: { status: 'up' },
+      search: { status: 'up' },
+    })
+    expect(records).toEqual([
+      expect.objectContaining({
+        check: 'database',
+        level: 'warn',
+        message: 'health.check.timeout',
+      }),
+    ])
+
+    // A lock let go within the limit only makes the database slow, and the site degraded.
+    lockHeldMs = 1_200
+    const slowed = check()
+    await vi.advanceTimersByTimeAsync(lockHeldMs)
+    const slow = await slowed
+
+    expect(probeConnections()[1]?.release).toHaveBeenCalledExactlyOnceWith()
+    expect(slow.status).toBe('degraded')
+    expect(slow.checks.database).toEqual({ durationMs: 1_200, reason: 'slow', status: 'degraded' })
+  })
+
+  it('closes the connection of a database read still running when the health check stops waiting', async () => {
+    vi.useFakeTimers()
+    const { logger, records } = silentLogger()
+    const { pool, probeConnections, query } = answeringPool()
+    const answer = query.getMockImplementation()!
+    // A read that never answers, as when PostgreSQL's cancel cannot reach the site: it runs until
+    // its connection is closed, and pg then fails it.
+    query.mockImplementation((text, values) =>
+      text.includes('content_publication_state')
+        ? new Promise(() => undefined)
+        : answer(text, values),
+    )
+
+    const checking = checkHealth(
+      healthProbesFor({ pool, repository: new PostgresContentRepository(pool) }),
+      { elapsed: () => Date.now(), logger },
+    )
+    await vi.advanceTimersByTimeAsync(defaultHealthTimeoutMs - 1)
+    expect(probeConnections()[0]?.release).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    const report = await checking
+
+    expect(probeConnections()[0]?.release).toHaveBeenCalledExactlyOnceWith(true)
+    expect(report.status).toBe('down')
+    expect(report.checks).toMatchObject({
+      database: { durationMs: defaultHealthTimeoutMs, reason: 'timeout', status: 'down' },
+      jobQueue: { status: 'up' },
+      search: { status: 'up' },
+    })
+    expect(records).toEqual([
+      expect.objectContaining({ check: 'database', message: 'health.check.timeout' }),
+    ])
+  })
+
+  it('gives back unused a connection that comes only after the database check stopped waiting', async () => {
+    const { connect, connections, pool } = answeringPool()
+    const opening = connect.getMockImplementation()!
+    let open = () => {}
+    connect.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          open = () => resolve(opening())
+        }),
+    )
+    const stop = new AbortController()
+
+    const reading = healthProbesFor({
+      pool,
+      repository: new PostgresContentRepository(pool),
+    }).database!.run(stop.signal)
+    stop.abort()
+    open()
+
+    await expect(reading).rejects.toBe(stop.signal.reason)
+    expect(connections).toEqual([expect.objectContaining({ statements: [] })])
+    expect(connections[0]?.release).toHaveBeenCalledExactlyOnceWith()
+  })
+
+  it('reports the database down when its reads find no publication version or answer unexpectedly', async () => {
+    const { logger, records } = silentLogger()
+    const check = async (probeAnswered: unknown) => {
+      const { pool, probeConnections, query } = answeringPool()
+      const answer = query.getMockImplementation()!
+      query.mockImplementation(async (text, values) =>
+        text.includes('content_publication_state') ? probeAnswered : answer(text, values),
+      )
+      const report = await checkHealth(
+        healthProbesFor({ pool, repository: new PostgresContentRepository(pool) }),
+        { elapsed: () => 0, logger },
+      )
+      // The reads themselves worked, so their connection goes back to the pool.
+      expect(probeConnections()[0]?.release).toHaveBeenCalledExactlyOnceWith()
+      return report
+    }
+
+    const [setting, , articleRead] = probeAnswer
+    const missing = await check([
+      setting,
+      { command: 'SELECT', rowCount: 0, rows: [] },
+      articleRead,
+    ])
+    const unexpected = await check(probeAnswer[1])
+
+    for (const report of [missing, unexpected]) {
+      expect(report.status).toBe('down')
+      expect(report.checks.database).toEqual({
+        durationMs: 0,
+        reason: 'unavailable',
+        status: 'down',
+      })
+    }
+    expect(records).toEqual([
+      expect.objectContaining({
+        check: 'database',
+        error: expect.objectContaining({
+          message: 'The publication version is missing. Apply the content migrations.',
+        }),
+      }),
+      expect.objectContaining({
+        check: 'database',
+        error: expect.objectContaining({ message: 'The database probe had an unexpected answer.' }),
+      }),
+    ])
   })
 
   it('reports a stale, failed, off-target or never-run backup and drill as degraded, never down', async () => {
