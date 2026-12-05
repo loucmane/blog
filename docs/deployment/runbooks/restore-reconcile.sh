@@ -14,9 +14,10 @@
 #     /absolute/private/reconcile
 #
 # It reads the inventory's files, then magazine-old (the frozen source) and magazine-new (the
-# restored copy), each in one read-only transaction, for exactly the rows it plans, and changes
-# nothing. Each run writes into a new private directory of its own inside the second argument, named
-# after its start time and process ID, as the inventory does:
+# restored copy), each in one read-only transaction, and changes nothing. It reads the restored copy
+# for exactly the rows it plans, and the frozen source for those rows and the fingerprint of every
+# other row of its subscriber tables. Each run writes into a new private directory of its own inside
+# the second argument, named after its start time and process ID, as the inventory does:
 #
 #   plan.sql             the SQL that the runbook's psql --single-transaction command applies to
 #                        magazine-new. It holds the rows it carries, addresses included, so it never
@@ -37,9 +38,10 @@
 # line names its class. "keep both databases closed" is a source-side stop: its reasons show, or
 # cannot rule out, that the frozen source's own privacy records are unsafe, so the frozen source
 # must not reopen either. Only reason 4 below says nothing against the frozen source: the plan
-# reaches it only after its replay has explained every subscriber record that differs. It prints
-# keys and counts only, never an address or a token. A token row's key is the SHA-256 that the
-# database keeps in place of the token, which no link can use.
+# reaches it only after its replay has explained every subscriber record that differs, and after
+# its second read has found every privacy record of the frozen source still as the inventory read
+# it. It prints keys and counts only, never an address or a token. A token row's key is the SHA-256
+# that the database keeps in place of the token, which no link can use.
 #
 # The rules follow what the application does (docs/worklog/blog-0046.9.md, Design). A "new" event
 # is one that the frozen source has and the restored copy lacks, by its ID. For each subscriber the
@@ -61,18 +63,21 @@
 #                           subscriber unsubscribed, sets unsubscribed_at when it has none,
 #                           withdraws every open consent and deletes every token.
 # The token that a confirmation or an unsubscribe used must be in the frozen source: of its purpose,
-# for the event's consent (an unsubscribe token names none), unused before the event, and used at
-# the event's time, no earlier than it was issued and before it expired. A later erasure deletes
-# every token, so a missing one passes only when the replay of its subscriber ends erased, as it
-# then does whatever the event did.
+# for the event's consent (an unsubscribe token names none), held by the replay unused right before
+# the event, and used at the event's time, no earlier than it was issued and before it expired. A
+# later erasure deletes every token, so a missing one passes only when the replay of its subscriber
+# ends erased, as it then does whatever the event did.
 #
 # Every transition also sets updated_at. The replayed row, consents and tokens must be the frozen
 # source's, and the columns that the application never changes must not change. So a subscriber
 # without new events is the same on both sides. The one exception is a token that only the frozen
 # source holds: issuing one writes no event, and the email that carries its link is already sent.
-# It must fit a point of the replayed history, a pending subscriber with that consent open for a
-# confirmation token or a confirmed one for an unsubscribe token, and be used as the events after
-# that point use every token.
+# The replay issues it where its issue time places it among its subscriber's events: after every
+# event stamped before it, before every event stamped after it, and after every event that the
+# restored copy holds, where the replay starts. The application must be able to issue it there: a
+# confirmation token to a pending subscriber with that consent open, an unsubscribe token to a
+# confirmed one. From there on, the replay holds it as it holds every token: the events after it
+# use it or delete it.
 #   subscription_events   new events are inserted. An event only in the restored copy, or one whose
 #                         contents differ, stops: the history is append-only.
 #   erasures              on each side, every subscriber that the history there records as erased
@@ -115,7 +120,7 @@ for side in source restored; do
     BEGIN {
       split(tables, list, "|"); for (n in list) subscriber[list[n]] = 1
       fields["subscribers"] = 9; fields["subscriber_consents"] = 6
-      fields["subscription_events"] = 6; fields["subscription_tokens"] = 8
+      fields["subscription_events"] = 6; fields["subscription_tokens"] = 10
       fields["outbox_events"] = 4
     }
     /^content\|/ { contents++ }
@@ -139,10 +144,11 @@ reason() {
     1) echo 'the frozen source lacks privacy records that the restored copy holds' ;;
     2) echo 'a privacy record changed in a way the application never makes' ;;
     3) echo "a privacy change has no matching event in the frozen source's history" ;;
-    4) echo 'a database changed after the inventory' ;;
+    4) echo 'the restored copy changed after the inventory' ;;
     5) echo "the two sides' subscriber or outbox tables differ in their columns" ;;
     6) echo "the frozen source's rows contradict an erasure that its history records" ;;
     7) echo "the restored copy's rows contradict an erasure that its history records" ;;
+    8) echo 'the frozen source changed after the inventory' ;;
   esac
 }
 
@@ -151,11 +157,14 @@ reason() {
 # 1 and 6 show that the frozen source lacks privacy records or contradicts an erasure; 2 and 3 show
 # a privacy record that one side holds against the application's rules, and nothing tells which
 # side; 5 stops before the replay, and 7 skips the replay of its subscribers, so neither can clear
-# the frozen source. Reason 4 comes only after the replay has explained every difference.
+# the frozen source; 8 shows that the frozen source no longer holds the records that the replay
+# cleared, so only a new inventory and its replay can clear it. Reason 4 comes only after the
+# replay has explained every difference, and after the second read has found every privacy record
+# of the frozen source as the inventory read it.
 stopped() {
   reasons=''
   class='the frozen source may reopen'
-  for number in 1 2 3 4 5 6 7; do
+  for number in 1 2 3 4 5 6 7 8; do
     if awk -F'\t' -v number="$number" '$1 == number { found = 1 } END { exit !found }' "$1"; then
       reasons="${reasons:+$reasons; }$(reason "$number")"
       [ "$number" = 4 ] || class='keep both databases closed'
@@ -228,18 +237,22 @@ records "$inventory/restored.inventory" > restored.records
 #                        history of its subscriber on that side
 #   subscription_tokens  a subscriber, b purpose, c unused|consumed, d hash without consumed_at,
 #                        e consumed_at, f consent or "-", g valid|invalid|- (used between its issue
-#                        and its expiry, used otherwise, unused)
+#                        and its expiry, used otherwise, unused), h the number of events of its
+#                        subscriber on that side stamped before its issue, i those stamped no later
 #   outbox_events        a type, b subscriber, c consent or "-"
 #
 # The replayed state of the subscriber in hand: exists, status, address ("address" or "erased"),
 # created, confirmed, unsubscribed and updated, which are times as above; made when its first new
 # event created it; and set_<field> when a new event set that field, which tells a change that no
 # event explains (reason 3) from an event whose effect the frozen source lacks (reason 2). For each
-# of its consents: consent_held, consent_subscriber, withdrawn and withdrew (set by a new event),
-# granted, and the steps open_from and open_until between which it is open. For each of its tokens:
-# token_held, token_used, token_touched and token_gone (an erasure deleted it). Step p is the state
-# after p new events. unauthorized counts its confirmations and unsubscribes whose token the frozen
-# source lacks, each in unauthorized_event and unauthorized_why.
+# of its consents: consent_held, consent_subscriber, withdrawn and withdrew (set by a new event), and
+# granted. For each of its tokens: token_held, token_used, token_touched and token_gone (an erasure
+# deleted it). For a token that only the frozen source holds: issue_from and issue_until, the steps
+# between which its issue time places its issue; issue_early when an event that the restored copy
+# holds was stamped after it; and issued_at, the step at which the replay issued it, or -1. Step p is
+# the state after p new events. unauthorized counts its confirmations and unsubscribes whose token
+# the replay does not hold, each in unauthorized_event and unauthorized_why. old_last gives, for each
+# subscriber, the place of its last event that both sides hold.
 awk -F'\t' -v OFS='\t' '
   function say(number, name, row, why) { print "stop", number, name, row, why }
   # A row to carry, of subscriber s ("" for an outbox row, which the replay does not read).
@@ -250,58 +263,98 @@ awk -F'\t' -v OFS='\t' '
   function has(side, name, row) { return (side, name, row) in held }
   # Whether the consent `row` belongs to subscriber s in the replayed state.
   function consent_of(s, row) { return consent_held[row] && consent_subscriber[row] == s }
-  # Withdraws every open consent of subscriber s at time `at`, by its p-th new event.
-  function withdraw_consents(s, at, p,   n, row) {
+  # Withdraws every open consent of subscriber s at time `at`.
+  function withdraw_consents(s, at,   n, row) {
     for (n = members["subscriber_consents", s]; n > 0; n--) {
       row = member["subscriber_consents", s, n]
       if (consent_of(s, row) && withdrawn[row] == "-") {
         withdrawn[row] = at
         withdrew[row] = 1
-        open_until[row] = p
       }
     }
   }
-  # Uses every unused token of subscriber s, or only those of `purpose`, at time `at`.
-  function use_tokens(s, at, purpose,   n, row) {
+  # Uses every unused token of subscriber s, or only those of `purpose`, at time `at`. A token that
+  # the restored copy holds has its purpose there, and one that only the frozen source holds there.
+  function use_tokens(s, at, purpose,   n, row, side) {
     for (n = members["subscription_tokens", s]; n > 0; n--) {
       row = member["subscription_tokens", s, n]
+      side = has("R", "subscription_tokens", row) ? "R" : "F"
       if (token_held[row] && !token_gone[row] && token_used[row] == "-" &&
-          (purpose == "" || b["R", "subscription_tokens", row] == purpose)) {
+          (purpose == "" || b[side, "subscription_tokens", row] == purpose)) {
         token_used[row] = at
         token_touched[row] = 1
       }
     }
   }
-  # Whether the frozen source holds the token that the application used for the new event at time
-  # `at` of subscriber s: a token of `purpose` for the consent `consent` ("-" for none), unused
-  # before the event, and used at the time of the event, no earlier than it was issued and before it
-  # expired. Unused before the event: the replay holds it unused, or only the frozen source holds
-  # it, and issued() then checks the point of the history where the application issued it.
+  # Whether the replay holds, unused right before the new event at time `at` of subscriber s, the
+  # token that the application used for that event, as the frozen source shows it: a token of
+  # `purpose` for the consent `consent` ("-" for none), used at the time of the event, no earlier
+  # than it was issued and before it expired. The replay holds a token of the restored copy from its
+  # start, and one that only the frozen source holds from the step where issue_tokens issued it.
   function authorized(s, purpose, consent, at,   n, row) {
     for (n = members["subscription_tokens", s]; n > 0; n--) {
       row = member["subscription_tokens", s, n]
-      if (has("F", "subscription_tokens", row) && b["F", "subscription_tokens", row] == purpose &&
+      if (token_held[row] && !token_gone[row] && token_used[row] == "-" &&
+          has("F", "subscription_tokens", row) && b["F", "subscription_tokens", row] == purpose &&
           f["F", "subscription_tokens", row] == consent && e["F", "subscription_tokens", row] == at &&
-          g["F", "subscription_tokens", row] == "valid" &&
-          (!token_held[row] || (!token_gone[row] && token_used[row] == "-")))
+          g["F", "subscription_tokens", row] == "valid")
         return 1
     }
     return 0
   }
-  # Records the new event `ev` as one whose token the frozen source lacks. The replay ends with the
+  # Records the new event `ev` as one without the token that it used. The replay ends with the
   # check: only a later erasure, which deletes every token, explains that.
   function unauthorized_by(ev, why) {
     unauthorized_event[++unauthorized] = ev
     unauthorized_why[unauthorized] = why
   }
-  # Applies the new event `ev`, the p-th of subscriber s, to the replayed state as the application
-  # applies it, or returns why the application never records that event in that state.
-  function apply_event(s, ev, p,   type, at, consent, n) {
+  # The steps of the replay of subscriber s between which the issue time of the token `row`, which
+  # only the frozen source holds, places its issue: after every new event stamped before it, and
+  # before every new event stamped after it. A new event stamped at the same time may come on either
+  # side. The inventory gives, in h, the number of events of the subscriber stamped before the
+  # token, and in i the number stamped no later. The replay starts after every event that the
+  # restored copy holds, so one of those that was stamped after the token leaves it no step.
+  function place_issue(s, row, events,   p, place) {
+    issue_from[row] = issue_until[row] = 0
+    for (p = 1; p <= events; p++) {
+      place = e["F", "subscription_events", order[p]] + 0
+      if (place <= h["F", "subscription_tokens", row] + 0) issue_from[row] = p
+      if (place <= i["F", "subscription_tokens", row] + 0) issue_until[row] = p
+    }
+    issue_early[row] = (old_last[s] + 0 > i["F", "subscription_tokens", row] + 0)
+  }
+  # Issues, at step p of the replay of subscriber s, each token that only the frozen source holds,
+  # that the replay has not issued yet, whose issue time allows step p, and that the application
+  # issues in the state there: a confirmation token for an open consent of a pending subscriber, an
+  # unsubscribe token to a confirmed one, each with an address. It takes the first such step, which
+  # the application could take at that time, so a plan that follows from it describes a history
+  # that the application can make. Another step that allows the token comes before the same event
+  # that uses or deletes it, except when the issue time ties with a whole unsubscribe and new
+  # confirmation of the subscriber; the plan then at most stops on a valid history.
+  function issue_tokens(s, p,   n, row, consent) {
+    if (!exists || address != "address") return
+    for (n = members["subscription_tokens", s]; n > 0; n--) {
+      row = member["subscription_tokens", s, n]
+      if (has("R", "subscription_tokens", row) || !has("F", "subscription_tokens", row) ||
+          issued_at[row] >= 0 || issue_early[row] || p < issue_from[row] || p > issue_until[row])
+        continue
+      consent = f["F", "subscription_tokens", row]
+      if (b["F", "subscription_tokens", row] == "confirm") {
+        if (status != "pending" || !consent_of(s, consent) || withdrawn[consent] != "-") continue
+      } else if (b["F", "subscription_tokens", row] != "unsubscribe" || status != "confirmed" ||
+                 consent != "-")
+        continue
+      issued_at[row] = p
+      token_held[row] = 1
+      token_used[row] = "-"
+    }
+  }
+  # Applies the new event `ev` of subscriber s to the replayed state as the application applies it,
+  # or returns why the application never records that event in that state.
+  function apply_event(s, ev,   type, at, consent, n) {
     type = b["F", "subscription_events", ev]
     at = d["F", "subscription_events", ev]
     consent = c["F", "subscription_events", ev]
-    event_type[p] = type
-    event_at[p] = at
     if (type == "confirmation-requested") {
       if (consent == "-") return "this request names no consent"
       if (exists && address == "erased") return "this request names an erased subscriber"
@@ -330,7 +383,6 @@ awk -F'\t' -v OFS='\t' '
       opened[consent] = consent_held[consent] = 1
       consent_subscriber[consent] = s
       granted[consent] = at
-      open_from[consent] = p
       return ""
     }
     if (!exists) return "this event comes before the request that creates its subscriber"
@@ -354,14 +406,14 @@ awk -F'\t' -v OFS='\t' '
       status = "unsubscribed"
       unsubscribed = updated = at
       set_status = set_unsubscribed = set_updated = 1
-      withdraw_consents(s, at, p)
+      withdraw_consents(s, at)
       use_tokens(s, at, "")
       return ""
     }
     if (type == "exported") return ""
     if (type == "erased") {
       for (n = members["subscription_tokens", s]; n > 0; n--) token_gone[member["subscription_tokens", s, n]] = 1
-      withdraw_consents(s, at, p)
+      withdraw_consents(s, at)
       address = "erased"
       confirmed = "-"
       status = "unsubscribed"
@@ -381,34 +433,6 @@ awk -F'\t' -v OFS='\t' '
     }
     number = 3
     return "its " name " changed in a way that no new event explains"
-  }
-  # Why the token `row` of subscriber s, which only the frozen source holds, fits no step of the
-  # replayed history, or "" when it fits one. Issuing a token writes no event, so any step can be
-  # the one: the application issues a confirmation token for an open consent of a pending
-  # subscriber, and an unsubscribe token to a confirmed one. The events after that step use it as
-  # they use every token. Sets the reason in number.
-  function issued(s, row, events,   purpose, consent, p, q, fits, at) {
-    purpose = b["F", "subscription_tokens", row]
-    consent = f["F", "subscription_tokens", row]
-    fits = 0
-    for (p = 0; p <= events; p++) {
-      if (!step_exists[p] || step_address[p] != "address") continue
-      if (purpose == "confirm") {
-        if (step_status[p] != "pending" || !consent_of(s, consent) || open_from[consent] < 0 ||
-            open_from[consent] > p || open_until[consent] <= p) continue
-      } else if (purpose != "unsubscribe" || step_status[p] != "confirmed" || consent != "-") continue
-      fits = 1
-      at = "-"
-      for (q = p + 1; q <= events && at == "-"; q++)
-        if (event_type[q] == "unsubscribed" || (event_type[q] == "confirmed" && purpose == "confirm"))
-          at = event_at[q]
-      if (at == e["F", "subscription_tokens", row]) return ""
-    }
-    number = 2
-    if (!fits) return "no state in the history of its subscriber lets the application issue this token"
-    if (e["F", "subscription_tokens", row] == "-") return "its new events would have used this token"
-    number = 3
-    return "no new confirmation or unsubscribe explains the use of this token"
   }
   # The erasure rule of one side: every subscriber that the history there records as erased has
   # there no address, no confirmation time and the status unsubscribed, no open consent and no
@@ -471,27 +495,25 @@ awk -F'\t' -v OFS='\t' '
       consent_subscriber[row] = s
       withdrawn[row] = consent_held[row] ? d["R", "subscriber_consents", row] : "-"
       withdrew[row] = 0
-      open_from[row] = consent_held[row] && withdrawn[row] == "-" ? 0 : -1
-      open_until[row] = events + 1
     }
+    # A token of the restored copy is held from the start. One that only the frozen source holds is
+    # held from the step where issue_tokens issues it, within the steps that its issue time allows.
     for (n = members["subscription_tokens", s]; n > 0; n--) {
       row = member["subscription_tokens", s, n]
       token_held[row] = has("R", "subscription_tokens", row)
       token_used[row] = token_held[row] ? e["R", "subscription_tokens", row] : "-"
       token_touched[row] = token_gone[row] = 0
+      issued_at[row] = -1
+      if (!token_held[row] && has("F", "subscription_tokens", row)) place_issue(s, row, events)
     }
-    step_exists[0] = exists
-    step_status[0] = status
-    step_address[0] = address
+    issue_tokens(s, 0)
     for (p = 1; p <= events; p++) {
-      why = apply_event(s, order[p], p)
+      why = apply_event(s, order[p])
       if (why != "") {
         say(2, "subscription_events", order[p], why)
         return
       }
-      step_exists[p] = exists
-      step_status[p] = status
-      step_address[p] = address
+      issue_tokens(s, p)
     }
     # The application records a confirmation or an unsubscribe only with its token. A later erasure
     # deletes every token, and then the subscriber ends erased whatever the event did: only then
@@ -578,7 +600,9 @@ awk -F'\t' -v OFS='\t' '
     }
 
     # The tokens. One that the restored copy holds keeps every column but consumed_at, and a used
-    # one never changes again.
+    # one never changes again. One that only the frozen source holds was issued where its issue
+    # time places it, or the application could not issue it. From there on, each is used as the
+    # replay uses it.
     for (n = members["subscription_tokens", s]; n > 0; n--) {
       row = member["subscription_tokens", s, n]
       inF = has("F", "subscription_tokens", row)
@@ -593,21 +617,23 @@ awk -F'\t' -v OFS='\t' '
         }
         number = 1
         why = "only the restored copy holds this token, and no erasure explains that"
-      } else if (inR) {
-        if (d["F", "subscription_tokens", row] != d["R", "subscription_tokens", row] ||
-            (e["R", "subscription_tokens", row] != "-" &&
-             e["F", "subscription_tokens", row] != e["R", "subscription_tokens", row]))
-          why = "this token changed in more than its use"
-        else if (token_gone[row]) why = "its new events erase its subscriber, but the frozen source holds this token"
-        else if (token_used[row] != e["F", "subscription_tokens", row]) {
-          if (!token_touched[row]) {
-            number = 3
-            why = "no new confirmation or unsubscribe explains the use of this token"
-          } else if (e["F", "subscription_tokens", row] == "-")
-            why = "its new events use this token, but the frozen source holds it unused"
-          else why = "this token was used at another time than its new events use it"
-        }
-      } else why = issued(s, row, events)
+      } else if (inR && (d["F", "subscription_tokens", row] != d["R", "subscription_tokens", row] ||
+                         (e["R", "subscription_tokens", row] != "-" &&
+                          e["F", "subscription_tokens", row] != e["R", "subscription_tokens", row])))
+        why = "this token changed in more than its use"
+      else if (!inR && issue_early[row])
+        why = "this token was issued before an event that the restored copy already holds"
+      else if (!inR && issued_at[row] < 0)
+        why = "the application cannot issue this token in the state of its subscriber at the time of its issue"
+      else if (token_gone[row]) why = "its new events erase its subscriber, but the frozen source holds this token"
+      else if (token_used[row] != e["F", "subscription_tokens", row]) {
+        if (!token_touched[row]) {
+          number = 3
+          why = "no new confirmation or unsubscribe explains the use of this token"
+        } else if (e["F", "subscription_tokens", row] == "-")
+          why = "its new events use this token, but the frozen source holds it unused"
+        else why = "this token was used at another time than its new events use it"
+      }
       if (why != "") say(number, "subscription_tokens", row, why)
       else if (!same) plan(inR ? 7 : 8, inR ? "update" : "insert", "subscription_tokens", row, s)
     }
@@ -624,14 +650,16 @@ awk -F'\t' -v OFS='\t' '
     f[side, $1, $2] = $9
     g[side, $1, $2] = $10
     h[side, $1, $2] = $11
+    i[side, $1, $2] = $12
     rows[$1, $2] = 1
     next
   }
   { space = index($0, " "); owner[substr($0, 1, space - 1), substr($0, space + 1)] = 1 }
   END {
-    # Whose each record is, every erasure in the history of each side, and the new events of each
-    # subscriber. A consent or token that names another subscriber on each side stops. Each row of
-    # the restored copy is also listed under its subscriber there, in r_member.
+    # Whose each record is, every erasure in the history of each side, the new events of each
+    # subscriber, and the place of its last event that both sides hold. A consent or token that
+    # names another subscriber on each side stops. Each row of the restored copy is also listed
+    # under its subscriber there, in r_member.
     for (joined in rows) {
       split(joined, parts, SUBSEP)
       name = parts[1]
@@ -654,7 +682,10 @@ awk -F'\t' -v OFS='\t' '
       if (name == "subscription_events") {
         if (inF && b["F", name, row] == "erased") erased["F", a["F", name, row]] = 1
         if (inR && b["R", name, row] == "erased") erased["R", a["R", name, row]] = 1
-        if (inF && inR && hash["F", name, row] == hash["R", name, row]) continue
+        if (inF && inR && hash["F", name, row] == hash["R", name, row]) {
+          if (e["F", name, row] + 0 > old_last[s] + 0) old_last[s] = e["F", name, row] + 0
+          continue
+        }
         if (!inF) say(1, name, row, "only the restored copy holds this event")
         else if (inR) say(2, name, row, "this event differs between the two sides")
         else {
@@ -714,8 +745,10 @@ fi
 # Reads the planned rows from both sides, in one read-only transaction each: each found row's table,
 # key and fingerprint. On the frozen source it also reads the row itself, in hexadecimal, and the
 # statement that writes it into the restored copy. The statement reads the row from the plan's own
-# table, so its text holds no row. The wanted rows are SQL literals: a key's single quotes are
-# doubled.
+# table, so its text holds no row. On the frozen source it also reads the table, key and
+# fingerprint of every other row of the subscriber tables: the replay cleared the privacy records
+# that the inventory read there, so the frozen source must still hold exactly those. The wanted rows
+# are SQL literals: a key's single quotes are doubled.
 awk -F'\t' -v q="'" '
   { key = $4; gsub(q, q q, key); values = values separator "    (" q $3 q ", " q key q ", " q $2 q ")"; separator = ",\n" }
   END { print values }' planned > wanted.values
@@ -750,6 +783,19 @@ SQL
   SELECT w.table_name, w.row_key, w.action, 'id', to_jsonb(t)
     FROM wanted AS w JOIN public.outbox_events AS t ON t.id = (w.row_key::json ->> 0)
    WHERE w.table_name = 'outbox_events'
+), held AS (
+  -- Every row of the subscriber tables, keyed as the inventory keys it.
+  SELECT 'subscribers' AS table_name, json_build_array(t.id)::text AS row_key, to_jsonb(t) AS content
+    FROM public.subscribers AS t
+  UNION ALL
+  SELECT 'subscriber_consents', json_build_array(t.id)::text, to_jsonb(t)
+    FROM public.subscriber_consents AS t
+  UNION ALL
+  SELECT 'subscription_events', json_build_array(t.id)::text, to_jsonb(t)
+    FROM public.subscription_events AS t
+  UNION ALL
+  SELECT 'subscription_tokens', json_build_array(t.token_hash)::text, to_jsonb(t)
+    FROM public.subscription_tokens AS t
 )
 SELECT f.table_name || chr(9) || f.row_key || chr(9)
        || encode(sha256(convert_to(f.content::text, 'UTF8')), 'hex')
@@ -771,6 +817,13 @@ SELECT f.table_name || chr(9) || f.row_key || chr(9)
          FROM pg_attribute AS a
         WHERE a.attrelid = to_regclass('public.' || f.table_name) AND a.attnum > 0
           AND NOT a.attisdropped AND a.attname <> f.key_column) AS listed
+UNION ALL
+-- On the frozen source, every other row of the subscriber tables, with its fingerprint only.
+SELECT h.table_name || chr(9) || h.row_key || chr(9)
+       || encode(sha256(convert_to(h.content::text, 'UTF8')), 'hex')
+  FROM held AS h
+ WHERE :'side' = 'source'
+   AND NOT EXISTS (SELECT 1 FROM found AS f WHERE f.table_name = h.table_name AND f.row_key = h.row_key)
  ORDER BY 1;
 SELECT 'end';
 COMMIT;
@@ -802,18 +855,43 @@ done
 
 # Checks each planned row against what the inventory read: present on the frozen source unless it
 # is deleted, absent from the restored copy when it is inserted, and with the same fingerprint on
-# each side where the inventory has one. Then writes the plan's expected fingerprints, the rows it
-# carries as \bind parameters, and its statements, in the planned order.
+# each side where the inventory has one. It checks every privacy record of the frozen source as
+# well: each that the inventory read must still be there with the same fingerprint, and no other.
+# A difference on the frozen source stops with reason 8, which keeps both databases closed: the
+# replay cleared the records that the inventory read, not the ones that the frozen source now
+# holds. A difference on the restored copy alone stops with reason 4. Then writes the plan's
+# expected fingerprints, the rows it carries as \bind parameters, and its statements, in the
+# planned order.
 : > contents.sql
-awk -F'\t' -v OFS='\t' -v q="'" '
+awk -F'\t' -v OFS='\t' -v q="'" -v tables="$subscriber_tables" '
   function quoted(text) { gsub(q, q q, text); return q text q }
+  function drifted(number, t, k) {
+    print number, t " " k ": not as the inventory read it in " (number == 8 ? "the frozen source" : "the restored copy")
+    failed = 1
+  }
+  BEGIN { split(tables, list, "|"); for (n in list) privacy[list[n]] = 1 }
   FILENAME == ARGV[1] { count++; action[count] = $2; table[count] = $3; key[count] = $4; next }
   FILENAME == ARGV[2] { inventoried["F", $1, $2] = $3; next }
   FILENAME == ARGV[3] { inventoried["R", $1, $2] = $3; next }
   $0 == "end" { next }
-  FILENAME == ARGV[4] { now["F", $1, $2] = $3; content[$1, $2] = $4; statement[$1, $2] = $5; next }
+  FILENAME == ARGV[4] {
+    now["F", $1, $2] = $3
+    if (NF >= 5) { content[$1, $2] = $4; statement[$1, $2] = $5 }
+    next
+  }
   FILENAME == ARGV[5] { now["R", $1, $2] = $3; next }
   END {
+    # Every privacy record of the frozen source, as the inventory read it, and no other.
+    for (joined in inventoried) {
+      split(joined, parts, SUBSEP)
+      if (parts[1] == "F" && (parts[2] in privacy) &&
+          (!(joined in now) || now[joined] != inventoried[joined]))
+        drifted(8, parts[2], parts[3])
+    }
+    for (joined in now) {
+      split(joined, parts, SUBSEP)
+      if (parts[1] == "F" && (parts[2] in privacy) && !(joined in inventoried)) drifted(8, parts[2], parts[3])
+    }
     for (n = 1; n <= count; n++) {
       t = table[n]; k = key[n]
       inF = ("F", t, k) in now
@@ -821,10 +899,11 @@ awk -F'\t' -v OFS='\t' -v q="'" '
       keptR = inR && now["R", t, k] == inventoried["R", t, k]
       keptF = inF && (t == "outbox_events" || now["F", t, k] == inventoried["F", t, k])
       readF = statement[t, k] != "" && content[t, k] != ""
-      if (action[n] == "delete") good = !inF && keptR
-      else if (action[n] == "update") good = keptF && keptR && readF
-      else good = keptF && !inR && readF
-      if (!good) { print 4, t " " k ": not as the inventory read it"; failed = 1 }
+      if (action[n] == "delete") { source_kept = !inF; copy_kept = keptR }
+      else if (action[n] == "update") { source_kept = keptF && readF; copy_kept = keptR }
+      else { source_kept = keptF && readF; copy_kept = !inR }
+      if (!source_kept) drifted(8, t, k)
+      if (!copy_kept) drifted(4, t, k)
     }
     if (failed) exit
     for (n = 1; n <= count; n++) {

@@ -31,11 +31,11 @@
 # From the same snapshot it also records, for restore-reconcile.sh, the facts that the plan checks
 # for each record of the subscriber tables and each confirmation email of the outbox: its
 # subscriber, its status, type or purpose, the consent it names, whether it is erased, withdrawn or
-# consumed, whether a token was used between its issue and its expiry, the place of an event in its
-# subscriber's history, fingerprints of the columns that the application never changes, and a
-# fingerprint of each time that the application sets, so that a change can be matched to the event
-# that made it. It records the columns of those five tables too. A fingerprint is a SHA-256, like
-# the content lines: no address or token is written or printed.
+# consumed, whether a token was used between its issue and its expiry, the place of an event or of
+# a token's issue in its subscriber's history, fingerprints of the columns that the application
+# never changes, and a fingerprint of each time that the application sets, so that a change can be
+# matched to the event that made it. It records the columns of those five tables too. A
+# fingerprint is a SHA-256, like the content lines: no address or token is written or printed.
 #
 # An erasure that a database's history records means that the subscriber's data is gone there. So
 # on each side, every subscriber with an "erased" event must have no address, no confirmation time
@@ -77,9 +77,15 @@ echo "Run directory: $directory"
 #                         event's place in its subscriber's history on this side, ordered by
 #                         created_at, then by ID
 #   subscription_tokens   subscriber key, purpose, "unused" or "consumed", SHA-256 of the row without
-#                         consumed_at, the time consumed_at, consent key or "-", and "valid" when it
+#                         consumed_at, the time consumed_at, consent key or "-", "valid" when it
 #                         was used no earlier than its created_at and before its expires_at,
-#                         "invalid" when it was used otherwise, or "-" when it is unused
+#                         "invalid" when it was used otherwise, or "-" when it is unused, then the
+#                         place of its issue in its subscriber's history on this side: the number
+#                         of events of its subscriber stamped before its created_at, and the number
+#                         stamped no later. Issuing a token writes no event, so this is the only
+#                         trace of when the application issued it. These two need the events table,
+#                         so a side without it records no token facts, and the inventory stops there
+#                         on the missing table
 #   outbox_events         type, subscriber key, consent key or "-"; confirmation emails only
 #
 # A known limitation of the place (blog-pm6k): a request reads the clock before it takes its
@@ -129,7 +135,7 @@ SELECT 'column|' || c.relname || '|' || a.attname || '|' || format_type(a.atttyp
  ORDER BY 1;
 SELECT v.facts
   FROM (VALUES
-    ('subscribers', $facts$
+    ('subscribers', 'subscribers', $facts$
       SELECT 'fact|subscribers|' || json_build_array(t.id)::text || chr(9) || t.status || chr(9)
              || CASE WHEN t.email_canonical IS NULL THEN 'erased' ELSE 'address' END || chr(9)
              || encode(sha256(convert_to(json_build_array(t.created_at)::text, 'UTF8')), 'hex')
@@ -143,7 +149,7 @@ SELECT v.facts
              || chr(9) || encode(sha256(convert_to((to_jsonb(t) - ARRAY['email_canonical', 'status',
                   'confirmed_at', 'unsubscribed_at', 'updated_at'])::text, 'UTF8')), 'hex')
         FROM public.subscribers AS t$facts$),
-    ('subscriber_consents', $facts$
+    ('subscriber_consents', 'subscriber_consents', $facts$
       SELECT 'fact|subscriber_consents|' || json_build_array(t.id)::text || chr(9)
              || json_build_array(t.subscriber_id)::text || chr(9)
              || CASE WHEN t.withdrawn_at IS NULL THEN 'open' ELSE 'withdrawn' END || chr(9)
@@ -152,7 +158,7 @@ SELECT v.facts
                   json_build_array(t.withdrawn_at)::text, 'UTF8')), 'hex') END
              || chr(9) || encode(sha256(convert_to(json_build_array(t.granted_at)::text, 'UTF8')), 'hex')
         FROM public.subscriber_consents AS t$facts$),
-    ('subscription_events', $facts$
+    ('subscription_events', 'subscription_events', $facts$
       SELECT 'fact|subscription_events|' || json_build_array(t.id)::text || chr(9)
              || json_build_array(t.subscriber_id)::text || chr(9) || t.type || chr(9)
              || CASE WHEN t.consent_id IS NULL THEN '-'
@@ -161,7 +167,7 @@ SELECT v.facts
              || chr(9) || (row_number() OVER (PARTITION BY t.subscriber_id
                                               ORDER BY t.created_at, t.id COLLATE "C"))::text
         FROM public.subscription_events AS t$facts$),
-    ('subscription_tokens', $facts$
+    ('subscription_tokens', 'subscription_events', $facts$
       SELECT 'fact|subscription_tokens|' || json_build_array(t.token_hash)::text || chr(9)
              || json_build_array(t.subscriber_id)::text || chr(9) || t.purpose || chr(9)
              || CASE WHEN t.consumed_at IS NULL THEN 'unused' ELSE 'consumed' END || chr(9)
@@ -174,16 +180,22 @@ SELECT v.facts
                                WHEN t.created_at <= t.consumed_at AND t.consumed_at < t.expires_at
                                  THEN 'valid'
                                ELSE 'invalid' END
+             || chr(9) || (SELECT count(*) FROM public.subscription_events AS e
+                            WHERE e.subscriber_id = t.subscriber_id
+                              AND e.created_at < t.created_at)::text
+             || chr(9) || (SELECT count(*) FROM public.subscription_events AS e
+                            WHERE e.subscriber_id = t.subscriber_id
+                              AND e.created_at <= t.created_at)::text
         FROM public.subscription_tokens AS t$facts$),
-    ('outbox_events', $facts$
+    ('outbox_events', 'outbox_events', $facts$
       SELECT 'fact|outbox_events|' || json_build_array(t.id)::text || chr(9) || t.type || chr(9)
              || json_build_array(t.aggregate_id)::text || chr(9)
              || CASE WHEN t.payload ->> 'consentId' IS NULL THEN '-'
                      ELSE json_build_array(t.payload ->> 'consentId')::text END
         FROM public.outbox_events AS t
        WHERE t.type = 'email.subscription-confirm'$facts$)
-  ) AS v (name, facts)
- WHERE to_regclass('public.' || v.name) IS NOT NULL
+  ) AS v (name, needs, facts)
+ WHERE to_regclass('public.' || v.name) IS NOT NULL AND to_regclass('public.' || v.needs) IS NOT NULL
 \gexec
 SELECT 'end';
 COMMIT;
