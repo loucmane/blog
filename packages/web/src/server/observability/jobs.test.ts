@@ -6,7 +6,11 @@ import type { Clock } from '../content/ports'
 import { OutboxDispatcher } from '../outbox/dispatcher'
 import { InMemoryOutboxStore } from '../outbox/in-memory-outbox-store'
 import type { OutboxHandler } from '../outbox/ports'
-import { unreadableRun, type OperationRun } from '../operations/operation-runs'
+import {
+  clockSkewAllowanceMs,
+  unreadableRun,
+  type OperationRun,
+} from '../operations/operation-runs'
 import { outboxRetryDelaysMs } from '../outbox/retry'
 import {
   defaultJobBacklogMs,
@@ -613,7 +617,7 @@ describe('owner view of backups and restore drills', () => {
     ])
   })
 
-  it('names a stale, failed or off-target run plainly, each with one next step that points to the runbook', () => {
+  it('names a stale, failed, off-target or future-dated run plainly, each with one next step that points to the runbook', () => {
     const stale = projectRecoveryView(
       { backup: run('backup', 25 * hour), restoreDrill: run('restore-drill', 36 * day) },
       options,
@@ -671,7 +675,15 @@ describe('owner view of backups and restore drills', () => {
       met: false,
       text: 'The restored copy was 2 days 3 hours old, over the 24-hour target.',
     })
-    const checks = [stale, failed, offTarget].flatMap(({ backup, restoreDrill }) => [
+    const ahead = projectRecoveryView(
+      { backup: run('backup', -day), restoreDrill: run('restore-drill', -day) },
+      options,
+    )
+    expect([ahead.backup.finding, ahead.restoreDrill.finding]).toEqual([
+      'clock_ahead',
+      'clock_ahead',
+    ])
+    const checks = [stale, failed, offTarget, ahead].flatMap(({ backup, restoreDrill }) => [
       backup,
       restoreDrill,
     ])
@@ -694,6 +706,57 @@ describe('owner view of backups and restore drills', () => {
       finding: 'stale',
       nextStep: `Ask your maintainer to check the backup schedule and to take a newer backup, as ${recoveryRunbook} describes.`,
       summary: `The last backup started at <${at(-(24 * 60 + 10))}> and worked, but that is more than 24 hours ago.`,
+    })
+  })
+
+  it('says a run dated ahead of the site’s clock cannot be aged, and asks for that clock to be checked', () => {
+    const backup = run('backup', -day)
+    const drill = run('restore-drill', -day)
+
+    const view = projectRecoveryView({ backup, restoreDrill: drill }, options)
+
+    expect(view.backup).toEqual({
+      ageMs: null,
+      finding: 'clock_ahead',
+      lastRun: backup,
+      measurements: [],
+      nextStep: `Ask your maintainer to check the clock of the machine that runs the backups, then take a new backup, as ${recoveryRunbook} describes.`,
+      summary: `The last backup worked, but its record says it started at <${at(24 * 60)}>, which is later than now. The site cannot tell how old it is.`,
+      title: 'Backup',
+    })
+    expect(view.restoreDrill).toMatchObject({
+      ageMs: null,
+      finding: 'clock_ahead',
+      lastRun: drill,
+      nextStep: `Ask your maintainer to check the clock of the machine that runs the restore drill, then run the drill again, as ${recoveryRunbook} describes.`,
+      summary: `The last restore drill worked, but its record says it finished at <${at(24 * 60)}>, which is later than now. The site cannot tell how long ago it ran.`,
+    })
+    expect(view.restoreDrill.measurements.map(({ met }) => met)).toEqual([true, true])
+
+    // A run dated ahead by no more than the allowance counts as just recorded.
+    const justAhead = projectRecoveryView(
+      {
+        backup: run('backup', -clockSkewAllowanceMs),
+        restoreDrill: run('restore-drill', -clockSkewAllowanceMs),
+      },
+      options,
+    )
+    for (const check of [justAhead.backup, justAhead.restoreDrill]) {
+      expect(check).toMatchObject({ ageMs: 0, finding: null, nextStep: null })
+    }
+
+    // A failure is reported as one even when it is dated ahead, and is not given an age either.
+    const failedAhead = projectRecoveryView(
+      {
+        backup: run('backup', -day, { failureReason: 'missing_object', outcome: 'failed' }),
+        restoreDrill: null,
+      },
+      options,
+    )
+    expect(failedAhead.backup).toMatchObject({
+      ageMs: null,
+      finding: 'last_run_failed',
+      summary: `The last backup did not work. It stopped at <${at(24 * 60)}>.`,
     })
   })
 

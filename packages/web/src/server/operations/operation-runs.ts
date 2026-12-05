@@ -71,7 +71,10 @@ export const unreadableRun = 'unreadable'
 /** The latest run of one kind: the run, null when none was recorded, or `unreadableRun`. */
 export type LatestOperationRun = OperationRun | null | typeof unreadableRun
 
-/** The latest run of each kind, by when it finished. */
+/**
+ * The latest run of each kind: the one recorded last, whatever times it carries. A run dated by a
+ * clock that ran ahead therefore never hides a run recorded after it.
+ */
 export interface LatestOperationRuns {
   readonly backup: LatestOperationRun
   readonly restoreDrill: LatestOperationRun
@@ -80,8 +83,8 @@ export interface LatestOperationRuns {
 /** Where the operator commands record their runs, and where the site reads the latest of each. */
 export interface OperationRunStore {
   /**
-   * The latest run of each kind. It rejects when the runs cannot be read, within the store's own
-   * time limit, or as soon as `signal` aborts.
+   * The latest run of each kind, the one recorded last. It rejects when the runs cannot be read,
+   * within the store's own time limit, or as soon as `signal` aborts.
    */
   latest(signal?: AbortSignal): Promise<LatestOperationRuns>
   record(run: OperationRun): Promise<void>
@@ -184,11 +187,6 @@ export function failedRestoreDrillRun(startedAt: Date, finishedAt: Date): Operat
   })
 }
 
-/** Orders runs by when they finished; of runs that finished together, the one recorded later. */
-function isLater(candidate: OperationRun, latest: OperationRun | null): boolean {
-  return latest === null || Date.parse(candidate.finishedAt) >= Date.parse(latest.finishedAt)
-}
-
 /** Runs kept in memory, in the order they were recorded: the store of unit tests. */
 export class InMemoryOperationRunStore implements OperationRunStore {
   private readonly runs: OperationRun[] = []
@@ -197,9 +195,10 @@ export class InMemoryOperationRunStore implements OperationRunStore {
     signal?.throwIfAborted()
     let backup: OperationRun | null = null
     let restoreDrill: OperationRun | null = null
+    // Each run replaces the one of its kind recorded before it, whatever their times.
     for (const run of this.runs) {
-      if (run.kind === 'backup' && isLater(run, backup)) backup = run
-      if (run.kind === 'restore-drill' && isLater(run, restoreDrill)) restoreDrill = run
+      if (run.kind === 'backup') backup = run
+      else restoreDrill = run
     }
     return { backup, restoreDrill }
   }
@@ -215,10 +214,17 @@ export class InMemoryOperationRunStore implements OperationRunStore {
  */
 export const restoreDrillCadenceMs = 35 * 24 * 60 * 60 * 1000
 
+/**
+ * How far ahead of the site's clock the time a run's age counts from may be while the run still
+ * counts as just recorded: the clocks of two hosts that keep time differ by seconds, not minutes. A
+ * run dated further ahead was recorded by a clock that ran ahead, so how old it is cannot be known.
+ */
+export const clockSkewAllowanceMs = 5 * 60_000
+
 /** What the health check and the owner job view say is wrong with a kind's latest run. */
 export type RecoveryFinding = Extract<
   HealthFinding,
-  'last_run_failed' | 'never_run' | 'stale' | 'targets_missed'
+  'clock_ahead' | 'last_run_failed' | 'never_run' | 'stale' | 'targets_missed'
 >
 /** A backup measures no recovery target, so it cannot miss one. */
 export type BackupFinding = Exclude<RecoveryFinding, 'targets_missed'>
@@ -227,18 +233,35 @@ export type BackupFinding = Exclude<RecoveryFinding, 'targets_missed'>
  * The instant a run's age counts from. A backup takes its snapshot after it starts and publishes
  * its set when it finishes, so counted from its start a backup is never reported younger than the
  * point a restore from it recovers to. A restore drill is due again a cadence after it finished.
- * Which run is the latest still goes by when runs finished.
+ * Which run is the latest goes by the order the runs were recorded, never by these times.
  */
 export function runAgeFrom(run: OperationRun): string {
   return run.kind === 'backup' ? run.startedAt : run.finishedAt
 }
 
 /**
- * How old a run is, in whole milliseconds and never negative; null for none: since a backup
- * started, or since a drill finished (`runAgeFrom`).
+ * How old a run is, in whole milliseconds and never negative: since a backup started, or since a
+ * drill finished (`runAgeFrom`). A run dated ahead of `now` by at most `clockSkewAllowanceMs` is 0
+ * old. Null for none, and for a run dated further ahead: its age is not known (`clock_ahead`).
  */
 export function runAgeMs(run: OperationRun | null, now: Date): number | null {
-  return run === null ? null : Math.max(0, Math.round(now.valueOf() - Date.parse(runAgeFrom(run))))
+  if (run === null) return null
+  const ageMs = Math.round(now.valueOf() - Date.parse(runAgeFrom(run)))
+  return ageMs < -clockSkewAllowanceMs ? null : Math.max(0, ageMs)
+}
+
+/**
+ * What the time a run's age counts from says about it: `clock_ahead` when its age is not known,
+ * being dated too far ahead of `now`; `stale` when it is older than `limitMs`; otherwise nothing.
+ */
+function ageFinding(
+  run: OperationRun,
+  now: Date,
+  limitMs: number,
+): Extract<RecoveryFinding, 'clock_ahead' | 'stale'> | null {
+  const ageMs = runAgeMs(run, now)
+  if (ageMs === null) return 'clock_ahead'
+  return ageMs > limitMs ? 'stale' : null
 }
 
 /** Whether a drill's measurement met its target; null when the drill did not measure it. */
@@ -251,21 +274,23 @@ export function recoveryTimeMet(run: OperationRun): boolean | null {
 }
 
 /**
- * What is wrong with the latest backup: none was recorded, it failed, or it started longer ago
- * than the recovery point target. A backup takes its snapshot after it starts, so once a restore
- * from it would lose more than the target allows, it is reported stale, however recently it
- * finished.
+ * What is wrong with the latest backup: none was recorded; it failed; it worked, but it started
+ * more than `clockSkewAllowanceMs` later than `now`, so its age is not known; or it started longer
+ * ago than the recovery point target. A backup takes its snapshot after it starts, so once a
+ * restore from it would lose more than the target allows, it is reported stale, however recently
+ * it finished.
  */
 export function backupFinding(run: OperationRun | null, now: Date): BackupFinding | null {
   if (run === null) return 'never_run'
   if (run.outcome === 'failed') return 'last_run_failed'
-  return (runAgeMs(run, now) ?? 0) > recoveryTargets.rpoMilliseconds ? 'stale' : null
+  return ageFinding(run, now, recoveryTargets.rpoMilliseconds)
 }
 
 /**
  * What is wrong with the latest restore drill: none was recorded; it failed, or it missed a
  * recovery target, which also fails a drill; it worked but does not meet the targets as they are
- * now; or it finished longer ago than the drill cadence.
+ * now; it finished more than `clockSkewAllowanceMs` later than `now`, so its age is not known; or
+ * it finished longer ago than the drill cadence.
  */
 export function restoreDrillFinding(run: OperationRun | null, now: Date): RecoveryFinding | null {
   if (run === null) return 'never_run'
@@ -275,5 +300,5 @@ export function restoreDrillFinding(run: OperationRun | null, now: Date): Recove
       : 'last_run_failed'
   }
   if (recoveryPointMet(run) !== true || recoveryTimeMet(run) !== true) return 'targets_missed'
-  return (runAgeMs(run, now) ?? 0) > restoreDrillCadenceMs ? 'stale' : null
+  return ageFinding(run, now, restoreDrillCadenceMs)
 }

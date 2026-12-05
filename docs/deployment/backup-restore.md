@@ -370,13 +370,20 @@ authentication or a production recovery objective.
 ## Health Reporting
 
 `GET /api/health` reports two checks read from the latest recorded runs, `backup` and
-`restoreDrill`. The latest run of each kind is the one that finished last. Each check holds a
-`status`, a `reason` from the fixed list below when it is degraded, `ageMs` once a run is
-recorded, and the probe's `durationMs`. For `backup`, `ageMs` counts the milliseconds since the
-latest backup started. The backup takes its snapshot just after it starts, so this age never
-understates how old the recoverable point is. For `restoreDrill`, `ageMs` counts from when the
-latest drill finished. Failure codes, timestamps, measurements, paths, keys, hosts, set names
-and counts stay out of the body.
+`restoreDrill`. The latest run of each kind is the one recorded last. The application database
+numbers runs in the order it stores them (the identity column `operation_runs.id`), and that
+order decides, not the times a run carries. A run dated by a host whose clock ran ahead
+therefore never hides a run recorded after it, such as a failed backup recorded once that clock
+is corrected. Each check holds a `status`, a `reason` from the fixed list below when it is
+degraded, `ageMs` once a run is recorded and its age is known, and the probe's `durationMs`. For
+`backup`, `ageMs` counts the milliseconds since the latest backup started. The backup takes its
+snapshot just after it starts, so this age never understates how old the recoverable point is.
+For `restoreDrill`, `ageMs` counts from when the latest drill finished. When that time, a
+backup's start or a drill's finish, is more than five minutes later than the site's clock
+(`clockSkewAllowanceMs`), a clock that ran ahead dated the run, and its age is not known:
+`ageMs` is left out, never reported as 0. A run dated ahead by five minutes or less counts as
+just recorded, with `ageMs` 0. Failure codes, timestamps, measurements, paths, keys, hosts, set
+names and counts stay out of the body.
 
 These checks never take the site `down`. A finding makes the overall status `degraded` and the
 endpoint still answers 200, which the container health check and
@@ -396,10 +403,13 @@ site is still only degraded. The in-memory owner test runtime has no database, s
 are `not_configured` there.
 
 The backup check is `up` when the latest backup succeeded and started within the 24-hour
-recovery point target. The drill check is `up` when the latest drill passed with both recovery
-targets met and finished within 35 days. That cadence is the monthly drill plus a few days'
-slack. Both limits are code constants (`recoveryTargets` and `restoreDrillCadenceMs`), so no
-environment variable configures them.
+recovery point target, at most five minutes ahead of the site's clock. The drill check is `up`
+when the latest drill passed with both recovery targets met and finished within 35 days, at
+most five minutes ahead of the site's clock. That cadence is the monthly drill plus a few days'
+slack. These limits are code constants (`recoveryTargets`, `restoreDrillCadenceMs` and
+`clockSkewAllowanceMs`), so no environment variable configures them. A run that failed, or a
+drill that missed its targets, is reported as such even when it is dated ahead, without
+`ageMs`; only a run that worked reports `clock_ahead`.
 
 | Check | Reason | Meaning | Operator action |
 | --- | --- | --- | --- |
@@ -410,6 +420,7 @@ environment variable configures them.
 | `restoreDrill` | `last_run_failed` | The latest drill failed for a reason other than its recovery targets. | Follow [Responding To A Failed Drill](#responding-to-a-failed-drill), then rerun into new targets. |
 | `restoreDrill` | `targets_missed` | The latest drill missed the 24-hour RPO or the four-hour RTO, or no longer meets them. | Correct the backup cadence (`rpo_exceeded`) or the restore path (`rto_exceeded`), then rerun the drill. |
 | `restoreDrill` | `stale` | The latest drill finished more than 35 days ago. | Run this month's drill. |
+| either | `clock_ahead` | The latest run worked, but the time its age counts from (a backup's start, a drill's finish) is more than five minutes later than the site's clock. A clock that ran ahead dated it, so how old the run is cannot be known, and `ageMs` is left out. | Compare the clock of the host that ran the command with the site's, and correct the one that is wrong. Then run a new backup or drill: the run recorded after the correction becomes the latest. |
 | either, `down` | `timeout` | The read of the runs did not finish in time. | Check the database's load and any long-held lock on `operation_runs`. |
 | either, `down` | `unavailable` | The runs could not be read, or that kind's latest stored row does not follow migration 0011. | Apply migration 0011 if it is missing. Otherwise read the logged `health.check.failed` error and inspect that kind's latest row in `operation_runs`. |
 
@@ -426,9 +437,10 @@ downloading and verifying copied sets as described above.
 The owner job view at `/owner/jobs` shows the same states in plain language. It says when the
 last backup started and when the last drill finished, the times their ages run from,
 whether each worked, and the drill's recovery point and time against their targets. A run that
-failed shows when it stopped. Each one that needs attention gets one next step pointing to this
-runbook. A maintainer can open the stored run, including both its times and its fixed failure
-code. When a run cannot be read, the page says so and still shows the publishing jobs. A failed
+failed shows when it stopped. A run that worked but is dated ahead of the site's clock says so,
+with no age. Each one that needs attention gets one next step pointing to this runbook. A
+maintainer can open the stored run, including both its times and its fixed failure code. When a
+run cannot be read, the page says so and still shows the publishing jobs. A failed
 read is logged as `owner.jobs.recovery.failed`.
 
 Migration 0011 adds the `operation_runs` table. Its checks admit only what the application
@@ -440,9 +452,11 @@ recovery evidence.
 
 ## Failure Handling
 
-- A failed backup or stale backup raises an actionable alert: the `backup` health check
-  degrades with `last_run_failed` or `stale` (see [Health Reporting](#health-reporting)).
-- A failed, off-target, stale or missing restore drill degrades the `restoreDrill` check.
+- A failed, stale or future-dated backup raises an actionable alert: the `backup` health check
+  degrades with `last_run_failed`, `stale` or `clock_ahead` (see
+  [Health Reporting](#health-reporting)).
+- A failed, off-target, stale, future-dated or missing restore drill degrades the `restoreDrill`
+  check.
 - A failed restore is a production-readiness blocker.
 - Backup jobs are idempotent and do not lock ordinary publishing longer than the accepted window.
 - Secrets, password reset tokens, signed URLs, and encryption keys are not embedded in portable exports.
