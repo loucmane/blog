@@ -13,11 +13,13 @@
 #   bash docs/deployment/runbooks/restore-reconcile.sh /absolute/private/inventory/run-... \
 #     /absolute/private/reconcile
 #
-# It reads the inventory's files, then magazine-old (the frozen source) and magazine-new (the
-# restored copy), each in one read-only transaction, and changes nothing. It reads the restored copy
+# It reads the inventory's files, then magazine-new (the restored copy) and, last, magazine-old (the
+# frozen source), each in one read-only transaction, and changes nothing. It reads the restored copy
 # for exactly the rows it plans, and the frozen source for those rows and the fingerprint of every
-# other row of its subscriber tables. Each run writes into a new private directory of its own inside
-# the second argument, named after its start time and process ID, as the inventory does:
+# other row of its subscriber tables. The frozen source comes last, so that no other read can wait
+# between its read and the verdict that rests on it. Each run writes into a new private directory of
+# its own inside the second argument, named after its start time and process ID, as the inventory
+# does:
 #
 #   plan.sql             the SQL that the runbook's psql --single-transaction command applies to
 #                        magazine-new. It holds the rows it carries, addresses included, so it never
@@ -39,9 +41,29 @@
 # cannot rule out, that the frozen source's own privacy records are unsafe, so the frozen source
 # must not reopen either. Only reason 4 below says nothing against the frozen source: the plan
 # reaches it only after its replay has explained every subscriber record that differs, and after
-# its second read has found every privacy record of the frozen source still as the inventory read
-# it. It prints keys and counts only, never an address or a token. A token row's key is the SHA-256
-# that the database keeps in place of the token, which no link can use.
+# its second read, the run's last, has found every privacy record of the frozen source still as the
+# inventory read it. Even so, no verdict reopens the frozen source by itself: a read is stale once
+# time has passed, so the runbook reopens it only after the reopen check below passes, right before
+# the reopen. It prints keys and counts only, never an address or a token. A token row's key is the
+# SHA-256 that the database keeps in place of the token, which no link can use.
+#
+# With --reopen-check before its two arguments, it checks instead whether the frozen source may
+# reopen now. migration-rollback.md, step 8, runs it right before any reopen, while the lockout of
+# the freeze is still in force:
+#
+#   bash docs/deployment/runbooks/restore-reconcile.sh --reopen-check \
+#     /absolute/private/inventory/run-... /absolute/private/reconcile
+#
+# Its inventory run is the one that the last plan read, or the last one when no plan ran; its
+# verdict must be RECONCILE or complete. The check decides as the plan does, from that run's files.
+# Then it reads the frozen source alone: the fingerprint of every row of its subscriber tables,
+# never a row itself. It reads nothing of the restored copy, which a plan's apply or the checks of
+# step 9 may have changed since, and it plans nothing. Its summary.txt ends with
+#
+#   Reopen check passed: the frozen source holds the privacy records that the replay cleared
+#
+# when the replay explained every subscriber record of that run and the frozen source still holds
+# exactly the privacy records that the run read, or with a STOP line, as above.
 #
 # The rules follow what the application does (docs/worklog/blog-0046.9.md, Design). A "new" event
 # is one that the frozen source has and the restored copy lacks, by its ID. For each subscriber the
@@ -76,20 +98,37 @@
 # event stamped before it, before every event stamped after it, and after every event that the
 # restored copy holds, where the replay starts. The application must be able to issue it there: a
 # confirmation token to a pending subscriber with that consent open, an unsubscribe token to a
-# confirmed one. From there on, the replay holds it as it holds every token: the events after it
-# use it or delete it.
+# confirmed one. It must also expire when the application's lifetime for its purpose ends: the
+# application sets the expiry from the issue time, so expires_at minus created_at is
+# confirm_lifetime_ms or unsubscribe_lifetime_ms below, exactly. Its expiry is then the true one,
+# and a use before it is a use within that lifetime. Otherwise the replay never issues it, so it
+# authorizes nothing, and it stops. From there on, the replay holds it as it holds every token: the
+# events after it use it or delete it.
 #   subscription_events   new events are inserted. An event only in the restored copy, or one whose
 #                         contents differ, stops: the history is append-only.
 #   erasures              on each side, every subscriber that the history there records as erased
 #                         has no address, no confirmation time and the status unsubscribed, no open
 #                         consent and no token there, whether or not its rows differ.
-#   outbox_events         a new confirmation email whose consent the plan inserts travels with it.
+#   outbox_events         a new confirmation email whose consent the plan inserts travels with it,
+#                         when its aggregate_id and the subscriber that its payload names are that
+#                         consent's subscriber. It travels only as the inventory read it: its
+#                         fingerprint must still be the inventory's when the plan reads it again.
 # Anything else stops, and one stop stops the whole plan, so that no privacy record is left behind.
 set -euo pipefail
 umask 077
 
 subscriber_tables='subscribers|subscriber_consents|subscription_events|subscription_tokens'
-usage='usage: bash restore-reconcile.sh /absolute/private/inventory/run-directory /absolute/private/directory'
+# How long a token works after the application issues it, in milliseconds, by purpose:
+# subscriptionTokenLifetimesMs in packages/web/src/server/subscriptions/tokens.ts, three days and
+# 365 days. packages/web/tests/docs/migration-runbook.test.ts fails when these differ from it.
+confirm_lifetime_ms=259200000
+unsubscribe_lifetime_ms=31536000000
+usage='usage: bash restore-reconcile.sh [--reopen-check] /absolute/private/inventory/run-directory /absolute/private/directory'
+mode=plan
+if [ "${1-}" = --reopen-check ]; then
+  mode=check
+  shift
+fi
 inventory=${1:?$usage}
 parent=${2:?$usage}
 
@@ -98,14 +137,17 @@ refuse() {
   exit 1
 }
 
-# The inventory run must be complete, end with RECONCILE, cover the five tables on both sides, and
-# come from a release of restore-inventory.sh that records the facts that this release reads.
+# The inventory run must be complete, end with RECONCILE (for the reopen check, with RECONCILE or
+# completion), cover the five tables on both sides, and come from a release of restore-inventory.sh
+# that records the facts that this release reads.
 for file in report.txt source.inventory restored.inventory both.tables only-in-source.rows; do
   [ -f "$inventory/$file" ] || refuse "the inventory run directory has no $file"
 done
 inventory=$(CDPATH='' cd -- "$inventory" && pwd)
-case "$(tail -n 1 "$inventory/report.txt")" in
-  'RECONCILE: '*) ;;
+case "$mode:$(tail -n 1 "$inventory/report.txt")" in
+  *:'RECONCILE: '*) ;;
+  'check:Inventory complete. Rows to account for: '*) ;;
+  check:*) refuse 'the inventory ended with neither RECONCILE nor completion, so it cleared nothing that a reopen could rest on' ;;
   *) refuse 'the inventory verdict is not RECONCILE, so there is nothing to plan' ;;
 esac
 for table in outbox_events subscriber_consents subscribers subscription_events subscription_tokens; do
@@ -120,8 +162,8 @@ for side in source restored; do
     BEGIN {
       split(tables, list, "|"); for (n in list) subscriber[list[n]] = 1
       fields["subscribers"] = 9; fields["subscriber_consents"] = 6
-      fields["subscription_events"] = 6; fields["subscription_tokens"] = 10
-      fields["outbox_events"] = 4
+      fields["subscription_events"] = 6; fields["subscription_tokens"] = 11
+      fields["outbox_events"] = 6
     }
     /^content\|/ { contents++ }
     /^fact\|/ {
@@ -158,9 +200,10 @@ reason() {
 # a privacy record that one side holds against the application's rules, and nothing tells which
 # side; 5 stops before the replay, and 7 skips the replay of its subscribers, so neither can clear
 # the frozen source; 8 shows that the frozen source no longer holds the records that the replay
-# cleared, so only a new inventory and its replay can clear it. Reason 4 comes only after the
-# replay has explained every difference, and after the second read has found every privacy record
-# of the frozen source as the inventory read it.
+# cleared, or the confirmation email that the plan selected by its facts, so only a new inventory
+# and its replay can clear it. Reason 4 comes only after the replay has explained every difference,
+# and after the second read, the run's last, has found every privacy record of the frozen source as
+# the inventory read it. The reopen check never reads the restored copy, so it never gives reason 4.
 stopped() {
   reasons=''
   class='the frozen source may reopen'
@@ -190,7 +233,8 @@ if ! cmp -s source.columns restored.columns; then
 fi
 
 # "<table>\t<key>\t<fingerprint>\t<facts...>" for each fact line of inventory $1, with the SHA-256 of
-# the row from its content line ("-" for the outbox, which the inventory does not fingerprint).
+# the row: from its content line, or, for a confirmation email of the outbox, which has none, from
+# its last fact.
 records() {
   awk -F'\t' -v OFS='\t' '
     function locate(field, kind,   bar) {
@@ -202,8 +246,13 @@ records() {
     /^content\|/ { locate($1, "content"); fingerprint[table, key] = $2; next }
     /^fact\|/ {
       locate($1, "fact")
+      last = NF
+      if (table == "outbox_events") {
+        fingerprint[table, key] = $NF
+        last = NF - 1
+      }
       facts = ""
-      for (field = 2; field <= NF; field++) facts = facts OFS $field
+      for (field = 2; field <= last; field++) facts = facts OFS $field
       count++
       row[count] = table SUBSEP key
       line[count] = table OFS key
@@ -238,8 +287,10 @@ records "$inventory/restored.inventory" > restored.records
 #   subscription_tokens  a subscriber, b purpose, c unused|consumed, d hash without consumed_at,
 #                        e consumed_at, f consent or "-", g valid|invalid|- (used between its issue
 #                        and its expiry, used otherwise, unused), h the number of events of its
-#                        subscriber on that side stamped before its issue, i those stamped no later
-#   outbox_events        a type, b subscriber, c consent or "-"
+#                        subscriber on that side stamped before its issue, i those stamped no later,
+#                        j its expiry minus its issue time, in microseconds
+#   outbox_events        a type, b subscriber (its aggregate_id), c consent or "-" and d subscriber
+#                        or "-" that its payload names; its fingerprint is the row's, from the facts
 #
 # The replayed state of the subscriber in hand: exists, status, address ("address" or "erased"),
 # created, confirmed, unsubscribed and updated, which are times as above; made when its first new
@@ -252,8 +303,11 @@ records "$inventory/restored.inventory" > restored.records
 # holds was stamped after it; and issued_at, the step at which the replay issued it, or -1. Step p is
 # the state after p new events. unauthorized counts its confirmations and unsubscribes whose token
 # the replay does not hold, each in unauthorized_event and unauthorized_why. old_last gives, for each
-# subscriber, the place of its last event that both sides hold.
-awk -F'\t' -v OFS='\t' '
+# subscriber, the place of its last event that both sides hold. confirm_lifetime and
+# unsubscribe_lifetime are the application's lifetimes of tokens, in microseconds, as j gives them.
+awk -F'\t' -v OFS='\t' \
+  -v confirm_lifetime="$((confirm_lifetime_ms * 1000))" \
+  -v unsubscribe_lifetime="$((unsubscribe_lifetime_ms * 1000))" '
   function say(number, name, row, why) { print "stop", number, name, row, why }
   # A row to carry, of subscriber s ("" for an outbox row, which the replay does not read).
   function plan(phase, action, name, row, s) {
@@ -323,6 +377,17 @@ awk -F'\t' -v OFS='\t' '
     }
     issue_early[row] = (old_last[s] + 0 > i["F", "subscription_tokens", row] + 0)
   }
+  # Whether the token `row`, which only the frozen source holds, expires when the application lets a
+  # token of its purpose expire: the application sets expires_at from created_at and the lifetime of
+  # the purpose, with one clock reading, so j, the one minus the other, is that lifetime exactly.
+  # Its expires_at is then its true expiry, and the "valid" of g, used before expires_at, means used
+  # within that lifetime. The values are compared as text, which both sides give as whole numbers.
+  function lasts(row,   lifetime) {
+    if (b["F", "subscription_tokens", row] == "confirm") lifetime = confirm_lifetime
+    else if (b["F", "subscription_tokens", row] == "unsubscribe") lifetime = unsubscribe_lifetime
+    else return 0
+    return (j["F", "subscription_tokens", row] "") == (lifetime "")
+  }
   # Issues, at step p of the replay of subscriber s, each token that only the frozen source holds,
   # that the replay has not issued yet, whose issue time allows step p, and that the application
   # issues in the state there: a confirmation token for an open consent of a pending subscriber, an
@@ -330,13 +395,15 @@ awk -F'\t' -v OFS='\t' '
   # the application could take at that time, so a plan that follows from it describes a history
   # that the application can make. Another step that allows the token comes before the same event
   # that uses or deletes it, except when the issue time ties with a whole unsubscribe and new
-  # confirmation of the subscriber; the plan then at most stops on a valid history.
+  # confirmation of the subscriber; the plan then at most stops on a valid history. A token whose
+  # expiry is not the one that the application gives it is never issued, so it authorizes nothing.
   function issue_tokens(s, p,   n, row, consent) {
     if (!exists || address != "address") return
     for (n = members["subscription_tokens", s]; n > 0; n--) {
       row = member["subscription_tokens", s, n]
       if (has("R", "subscription_tokens", row) || !has("F", "subscription_tokens", row) ||
-          issued_at[row] >= 0 || issue_early[row] || p < issue_from[row] || p > issue_until[row])
+          issued_at[row] >= 0 || issue_early[row] || p < issue_from[row] || p > issue_until[row] ||
+          !lasts(row))
         continue
       consent = f["F", "subscription_tokens", row]
       if (b["F", "subscription_tokens", row] == "confirm") {
@@ -600,9 +667,9 @@ awk -F'\t' -v OFS='\t' '
     }
 
     # The tokens. One that the restored copy holds keeps every column but consumed_at, and a used
-    # one never changes again. One that only the frozen source holds was issued where its issue
-    # time places it, or the application could not issue it. From there on, each is used as the
-    # replay uses it.
+    # one never changes again. One that only the frozen source holds expires as the application
+    # lets a token of its purpose expire, and was issued where its issue time places it, or the
+    # application could not issue it. From there on, each is used as the replay uses it.
     for (n = members["subscription_tokens", s]; n > 0; n--) {
       row = member["subscription_tokens", s, n]
       inF = has("F", "subscription_tokens", row)
@@ -621,6 +688,8 @@ awk -F'\t' -v OFS='\t' '
                          (e["R", "subscription_tokens", row] != "-" &&
                           e["F", "subscription_tokens", row] != e["R", "subscription_tokens", row])))
         why = "this token changed in more than its use"
+      else if (!inR && !lasts(row))
+        why = "the expiry of this token is not its issue time plus the lifetime that the application gives a token of its purpose"
       else if (!inR && issue_early[row])
         why = "this token was issued before an event that the restored copy already holds"
       else if (!inR && issued_at[row] < 0)
@@ -651,6 +720,7 @@ awk -F'\t' -v OFS='\t' '
     g[side, $1, $2] = $10
     h[side, $1, $2] = $11
     i[side, $1, $2] = $12
+    j[side, $1, $2] = $13
     rows[$1, $2] = 1
     next
   }
@@ -701,14 +771,21 @@ awk -F'\t' -v OFS='\t' '
     erasure_rule("F", 6)
     erasure_rule("R", 7)
     for (s in subject) if (!(s in contradicted)) replay(s)
-    # A new confirmation email travels with the consent it was queued for.
+    # A new confirmation email travels with the consent it was queued for. The application queues it
+    # in the request that grants the consent, for the subscriber of that consent: its aggregate_id
+    # and the subscriber that its payload names are that subscriber, and its email handler checks
+    # both.
     for (joined in owner) {
       split(joined, parts, SUBSEP)
       row = parts[2]
-      if (parts[1] == "outbox_events" && has("F", "outbox_events", row) &&
-          a["F", "outbox_events", row] == "email.subscription-confirm" &&
-          (c["F", "outbox_events", row] in inserted_consent))
-        plan(9, "insert", "outbox_events", row, "")
+      if (parts[1] != "outbox_events" || !has("F", "outbox_events", row) ||
+          a["F", "outbox_events", row] != "email.subscription-confirm" ||
+          !(c["F", "outbox_events", row] in inserted_consent))
+        continue
+      if (b["F", "outbox_events", row] != a["F", "subscriber_consents", c["F", "outbox_events", row]] ||
+          d["F", "outbox_events", row] != b["F", "outbox_events", row])
+        say(2, "outbox_events", row, "this confirmation email names another subscriber than the consent that it was queued for")
+      else plan(9, "insert", "outbox_events", row, "")
     }
     # What the replay read in the restored copy for each subscriber whose records the plan changes:
     # its row, or "-" when the restored copy has none, and each of its consents, events and tokens
@@ -726,20 +803,26 @@ awk -F'\t' -v OFS='\t' '$1 == "stop" { print $2, $3 " " $4 ": " $5 }' decisions 
 if [ -s stops ]; then
   stopped stops
 fi
-awk -F'\t' -v OFS='\t' '$1 == "plan" { print $2, $3, $4, $5 }' decisions | LC_ALL=C sort > planned
-if [ ! -s planned ]; then
-  refuse 'the inventory lists no subscriber record to plan'
-fi
-# What the replay read in the restored copy for the subscribers whose records the plan changes,
-# "<table>\t<key>\t<subscriber>\t<fingerprint>", which the apply checks under its lock.
-awk -F'\t' -v OFS='\t' '$1 == "read" { print $2, $3, $4, $5 }' decisions | LC_ALL=C sort -u > reads
+if [ "$mode" = check ]; then
+  # The reopen check carries nothing. So it reads no row that a plan would carry: of the frozen
+  # source only the fingerprint of each privacy record, and nothing of the restored copy.
+  : > planned
+else
+  awk -F'\t' -v OFS='\t' '$1 == "plan" { print $2, $3, $4, $5 }' decisions | LC_ALL=C sort > planned
+  if [ ! -s planned ]; then
+    refuse 'the inventory lists no subscriber record to plan'
+  fi
+  # What the replay read in the restored copy for the subscribers whose records the plan changes,
+  # "<table>\t<key>\t<subscriber>\t<fingerprint>", which the apply checks under its lock.
+  awk -F'\t' -v OFS='\t' '$1 == "read" { print $2, $3, $4, $5 }' decisions | LC_ALL=C sort -u > reads
 
-# After the apply the subscriber tables match, and the inventory lists only what the owner accounts
-# for: every other row that only the frozen source has.
-awk -F'\t' '$2 == "insert" { print $3 " " $4 }' planned | LC_ALL=C sort > carried.rows
-LC_ALL=C comm -23 "$inventory/only-in-source.rows" carried.rows > owner.rows
-if [ -n "$(sed -n -E "/^($subscriber_tables) /p" owner.rows)" ]; then
-  refuse 'a subscriber record would be left for the owner'
+  # After the apply the subscriber tables match, and the inventory lists only what the owner
+  # accounts for: every other row that only the frozen source has.
+  awk -F'\t' '$2 == "insert" { print $3 " " $4 }' planned | LC_ALL=C sort > carried.rows
+  LC_ALL=C comm -23 "$inventory/only-in-source.rows" carried.rows > owner.rows
+  if [ -n "$(sed -n -E "/^($subscriber_tables) /p" owner.rows)" ]; then
+    refuse 'a subscriber record would be left for the owner'
+  fi
 fi
 
 # Reads the planned rows from both sides, in one read-only transaction each: each found row's table,
@@ -748,10 +831,12 @@ fi
 # table, so its text holds no row. On the frozen source it also reads the table, key and
 # fingerprint of every other row of the subscriber tables: the replay cleared the privacy records
 # that the inventory read there, so the frozen source must still hold exactly those. The wanted rows
-# are SQL literals: a key's single quotes are doubled.
+# are SQL literals: a key's single quotes are doubled. Without a planned row, as in the reopen
+# check, no row is wanted, and the read gives the fingerprints of the frozen source's privacy records
+# alone.
 awk -F'\t' -v q="'" '
   { key = $4; gsub(q, q q, key); values = values separator "    (" q $3 q ", " q key q ", " q $2 q ")"; separator = ",\n" }
-  END { print values }' planned > wanted.values
+  END { print (values == "" ? "  SELECT NULL::text, NULL::text, NULL::text WHERE false" : "  VALUES\n" values) }' planned > wanted.values
 {
   cat <<'SQL'
 -- restore-reconcile: current rows
@@ -759,7 +844,6 @@ BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL TimeZone = 'UTC';
 SET LOCAL DateStyle = 'ISO, YMD';
 WITH wanted (table_name, row_key, action) AS (
-  VALUES
 SQL
   cat wanted.values
   cat <<'SQL'
@@ -844,9 +928,20 @@ trap 'rm -f "$directory/source.current" "$directory/contents.sql" "$directory/st
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# The restored copy first, and the frozen source last. Reason 4 alone lets the frozen source reopen,
+# so it rests on a read of the frozen source after which the run reads nothing else: a change of
+# the frozen source while the read of the restored copy waits is in that read. The reopen check
+# reads the frozen source alone, and its restored side is empty.
+restored_current=/dev/null
+if [ "$mode" = plan ]; then
+  current magazine-new restored > restored.current
+  restored_current=restored.current
+fi
 current magazine-old source > source.current
-current magazine-new restored > restored.current
 for side in source restored; do
+  if [ "$side" = restored ] && [ "$mode" = check ]; then
+    continue
+  fi
   if [ "$(tail -n 1 "$side.current")" != end ]; then
     echo "restore-reconcile: the $side read did not complete" >&2
     exit 1
@@ -854,14 +949,14 @@ for side in source restored; do
 done
 
 # Checks each planned row against what the inventory read: present on the frozen source unless it
-# is deleted, absent from the restored copy when it is inserted, and with the same fingerprint on
-# each side where the inventory has one. It checks every privacy record of the frozen source as
-# well: each that the inventory read must still be there with the same fingerprint, and no other.
-# A difference on the frozen source stops with reason 8, which keeps both databases closed: the
-# replay cleared the records that the inventory read, not the ones that the frozen source now
-# holds. A difference on the restored copy alone stops with reason 4. Then writes the plan's
-# expected fingerprints, the rows it carries as \bind parameters, and its statements, in the
-# planned order.
+# is deleted, absent from the restored copy when it is inserted, and on each side with the
+# fingerprint that the inventory read there, a confirmation email's from its facts. It checks every
+# privacy record of the frozen source as well: each that the inventory read must still be there
+# with the same fingerprint, and no other. A difference on the frozen source stops with reason 8,
+# which keeps both databases closed: the replay cleared the records that the inventory read, and a
+# confirmation email selected by its facts, not the ones that the frozen source now holds. A
+# difference on the restored copy alone stops with reason 4. Then writes the plan's expected
+# fingerprints, the rows it carries as \bind parameters, and its statements, in the planned order.
 : > contents.sql
 awk -F'\t' -v OFS='\t' -v q="'" -v tables="$subscriber_tables" '
   function quoted(text) { gsub(q, q q, text); return q text q }
@@ -897,7 +992,7 @@ awk -F'\t' -v OFS='\t' -v q="'" -v tables="$subscriber_tables" '
       inF = ("F", t, k) in now
       inR = ("R", t, k) in now
       keptR = inR && now["R", t, k] == inventoried["R", t, k]
-      keptF = inF && (t == "outbox_events" || now["F", t, k] == inventoried["F", t, k])
+      keptF = inF && now["F", t, k] == inventoried["F", t, k]
       readF = statement[t, k] != "" && content[t, k] != ""
       if (action[n] == "delete") { source_kept = !inF; copy_kept = keptR }
       else if (action[n] == "update") { source_kept = keptF && readF; copy_kept = keptR }
@@ -923,9 +1018,17 @@ awk -F'\t' -v OFS='\t' -v q="'" -v tables="$subscriber_tables" '
       }
       print line > "statements.sql"
     }
-  }' planned source.records restored.records source.current restored.current > stops
+  }' planned source.records restored.records source.current "$restored_current" > stops
 if [ -s stops ]; then
   stopped stops
+fi
+# The reopen check passes: the replay cleared the privacy records that the inventory read on the
+# frozen source, and its read, the run's last, found exactly those there.
+if [ "$mode" = check ]; then
+  echo 'Reopen check passed: the frozen source holds the privacy records that the replay cleared' > summary.partial
+  mv summary.partial summary.txt
+  cat summary.txt
+  exit 0
 fi
 
 # The rows that the replay read, as SQL values for the apply's check: each with its table, key

@@ -11,13 +11,14 @@
 #
 #   bash docs/deployment/runbooks/restore-inventory.sh /absolute/private/exit/inventory
 #
-# It reads each database in one read-only transaction and changes nothing. On each side it lists
-# the tables first and reads only those, so a table that is missing on one side is reported as
-# missing, and the inventory goes on with the others. Each run writes its files into a new private
-# directory of its own inside the given one, which it creates when needed. The run's directory is
-# named after its start time and process ID, and mkdir fails when it exists, so two runs never
-# share a file, and a run's verdict comes from its own files only. The run prints its directory,
-# then its report.txt. The report's last line is the verdict:
+# It reads each database in one read-only transaction and changes nothing: the restored copy first,
+# and the frozen source last, so that its verdict rests on its newest read of the frozen source. On
+# each side it lists the tables first and reads only those, so a table that is missing on one side
+# is reported as missing, and the inventory goes on with the others. Each run writes its files into
+# a new private directory of its own inside the given one, which it creates when needed. The run's
+# directory is named after its start time and process ID, and mkdir fails when it exists, so two
+# runs never share a file, and a run's verdict comes from its own files only. The run prints its
+# directory, then its report.txt. The report's last line is the verdict:
 #
 #   STOP, keep both databases closed: a table is missing on one side; no recorded evidence proves its rows
 #   RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh
@@ -31,11 +32,12 @@
 # From the same snapshot it also records, for restore-reconcile.sh, the facts that the plan checks
 # for each record of the subscriber tables and each confirmation email of the outbox: its
 # subscriber, its status, type or purpose, the consent it names, whether it is erased, withdrawn or
-# consumed, whether a token was used between its issue and its expiry, the place of an event or of
-# a token's issue in its subscriber's history, fingerprints of the columns that the application
-# never changes, and a fingerprint of each time that the application sets, so that a change can be
-# matched to the event that made it. It records the columns of those five tables too. A
-# fingerprint is a SHA-256, like the content lines: no address or token is written or printed.
+# consumed, whether a token was used between its issue and its expiry, how long a token was issued
+# for, the place of an event or of a token's issue in its subscriber's history, fingerprints of the
+# columns that the application never changes, a fingerprint of each time that the application sets,
+# so that a change can be matched to the event that made it, and a fingerprint of each confirmation
+# email. It records the columns of those five tables too. A fingerprint is a SHA-256, like the
+# content lines: no address or token is written or printed.
 #
 # An erasure that a database's history records means that the subscriber's data is gone there. So
 # on each side, every subscriber with an "erased" event must have no address, no confirmation time
@@ -85,8 +87,14 @@ echo "Run directory: $directory"
 #                         stamped no later. Issuing a token writes no event, so this is the only
 #                         trace of when the application issued it. These two need the events table,
 #                         so a side without it records no token facts, and the inventory stops there
-#                         on the missing table
-#   outbox_events         type, subscriber key, consent key or "-"; confirmation emails only
+#                         on the missing table. Last, how long it was issued for: its expires_at
+#                         minus its created_at, in microseconds
+#   outbox_events         type, subscriber key (aggregate_id), consent key or "-" and subscriber key
+#                         or "-" that its payload names, and the SHA-256 of the row; confirmation
+#                         emails only. The inventory never compares outbox rows between the two
+#                         sides, so this fingerprint is a fact, not a content line:
+#                         restore-reconcile.sh checks with it that a confirmation email that it
+#                         carries is still the row that the inventory read
 #
 # A known limitation of the place (blog-pm6k): a request reads the clock before it takes its
 # subscriber's lock, so a request that waited for another change of that subscriber carries an
@@ -186,12 +194,17 @@ SELECT v.facts
              || chr(9) || (SELECT count(*) FROM public.subscription_events AS e
                             WHERE e.subscriber_id = t.subscriber_id
                               AND e.created_at <= t.created_at)::text
+             || chr(9) || ((extract(epoch FROM t.expires_at) - extract(epoch FROM t.created_at))
+                           * 1000000)::bigint::text
         FROM public.subscription_tokens AS t$facts$),
     ('outbox_events', 'outbox_events', $facts$
       SELECT 'fact|outbox_events|' || json_build_array(t.id)::text || chr(9) || t.type || chr(9)
              || json_build_array(t.aggregate_id)::text || chr(9)
              || CASE WHEN t.payload ->> 'consentId' IS NULL THEN '-'
                      ELSE json_build_array(t.payload ->> 'consentId')::text END
+             || chr(9) || CASE WHEN t.payload ->> 'subscriberId' IS NULL THEN '-'
+                               ELSE json_build_array(t.payload ->> 'subscriberId')::text END
+             || chr(9) || encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex')
         FROM public.outbox_events AS t
        WHERE t.type = 'email.subscription-confirm'$facts$)
   ) AS v (name, needs, facts)
@@ -234,8 +247,10 @@ contradicted_erasures() {
     END { for (key in erased) if (!(key in held) || (key in kept)) print key }' "$1" | LC_ALL=C sort
 }
 
-inventory magazine-old > source.inventory
+# The frozen source last, so that no other read can wait between its read and the verdict that rests
+# on it.
 inventory magazine-new > restored.inventory
+inventory magazine-old > source.inventory
 for side in source restored; do
   if [ "$(tail -n 1 "$side.inventory")" != end ]; then
     echo "restore-inventory: the $side inventory did not complete" >&2

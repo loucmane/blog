@@ -241,6 +241,12 @@ describe('restore reconciliation on PostgreSQL 18', () => {
     shell('bash "$1" "$2"', [inventoryScript, path.join(directory, 'inventory')])
   const reconcile = (inventoryRun: string) =>
     shell('bash "$1" "$2" "$3"', [reconcileScript, inventoryRun, path.join(directory, 'reconcile')])
+  const reopenCheck = (inventoryRun: string) =>
+    shell('bash "$1" --reopen-check "$2" "$3"', [
+      reconcileScript,
+      inventoryRun,
+      path.join(directory, 'reconcile'),
+    ])
 
   /** Dumps database `from` now, and restores the dump into the empty database `to`. */
   function copyDatabase(from: string, to: string): void {
@@ -786,12 +792,13 @@ describe('restore reconciliation on PostgreSQL 18', () => {
     expect(carried.stdout.trimEnd().split('\n').at(-1)).toBe(planReady(6))
 
     // The damage: the token is dated before the request that granted its consent, after the
-    // snapshot, and is still used at the confirmation's time, after its date and before it
-    // expired. The application issues a confirmation token only for a consent that is open then.
-    await source.query('UPDATE subscription_tokens SET created_at = $2 WHERE subscriber_id = $1', [
-      id,
-      '2026-11-20T10:20:00.000Z',
-    ])
+    // snapshot, with the expiry that the application would have given it then, and is still used
+    // at the confirmation's time, after its date and before it expired. The application issues a
+    // confirmation token only for a consent that is open then.
+    await source.query(
+      'UPDATE subscription_tokens SET created_at = $2, expires_at = expires_at - (created_at - $2::timestamptz) WHERE subscriber_id = $1',
+      [id, '2026-11-20T10:20:00.000Z'],
+    )
     const token = await source.query<{ token_hash: string }>(
       'SELECT token_hash FROM subscription_tokens WHERE subscriber_id = $1',
       [id],
@@ -817,11 +824,34 @@ describe('restore reconciliation on PostgreSQL 18', () => {
       ].join('\n'),
     )
     expect(Object.keys(files)).not.toContain('plan.sql')
+
+    // Dated at its issue again, but expiring ten days after it, where the application gives a
+    // confirmation token three days: the token stops, and authorizes no confirmation.
+    await source.query(
+      "UPDATE subscription_tokens SET created_at = $2, expires_at = $2::timestamptz + interval '240 hours' WHERE subscriber_id = $1",
+      [id, issuedAt],
+    )
+    const moved = await reconcile(runDirectory(await inventory()) ?? '')
+    expect(moved.status).toBe(0)
+    const movedFiles = await runFiles(runDirectory(moved))
+    expect(movedFiles['summary.txt']).toBe(
+      [
+        `stop: subscription_events ["${event.rows[0]?.id ?? ''}"]: the frozen source holds no confirmation token of its consent that this confirmation used`,
+        `stop: subscription_tokens ["${token.rows[0]?.token_hash ?? ''}"]: the expiry of this token is not its issue time plus the lifetime that the application gives a token of its purpose`,
+        'STOP, keep both databases closed: a privacy record changed in a way the application never makes',
+        '',
+      ].join('\n'),
+    )
+    expect(Object.keys(movedFiles)).not.toContain('plan.sql')
     // The restored copy is unchanged: the reader is not there, let alone on the list.
     expect(await subscriberRows(restored)).toEqual(rows)
-    const shown = [carried, listed, planned]
+    const shown = [carried, listed, planned, moved]
       .flatMap((run) => [run.stdout, run.stderr])
-      .concat(Object.values(files), Object.values(await runFiles(runDirectory(listed))))
+      .concat(
+        Object.values(files),
+        Object.values(movedFiles),
+        Object.values(await runFiles(runDirectory(listed))),
+      )
       .join('\n')
     expect(shown).not.toContain(readers.arrives)
     expect(shown).not.toContain(issued?.token ?? '')
@@ -1270,6 +1300,116 @@ describe('restore reconciliation on PostgreSQL 18', () => {
     }
   }, 180_000)
 
+  it('keeps both databases closed when the frozen source changes while the plan reads the restored copy, and lets it reopen only on a check that passes', async () => {
+    const reader = await confirmedReader(readers.unsubscribes)
+    snapshot()
+    expect(
+      await services(source, after).subscriptions.unsubscribe({ token: reader.tokens[1] }),
+    ).toBe('unsubscribed')
+    const listed = await inventory()
+    expect(listed.stdout.trimEnd().split('\n').at(-1)).toBe(
+      'RECONCILE: subscriber records differ between the two sides; plan them with restore-reconcile.sh',
+    )
+    const inventoryRun = runDirectory(listed) ?? ''
+    const consent = await source.query<{ id: string; withdrawn_at: Date }>(
+      'SELECT id, withdrawn_at FROM subscriber_consents WHERE subscriber_id = $1',
+      [reader.id],
+    )
+    const consentId = consent.rows[0]?.id ?? ''
+    // After the inventory, the restored copy changes in a row that the plan carries, which alone
+    // would let the frozen source reopen.
+    await restored.query(
+      "UPDATE subscribers SET updated_at = updated_at + interval '1 second' WHERE id = $1",
+      [reader.id],
+    )
+    const rows = await subscriberRows(restored)
+
+    // A session holds the restored copy's subscribers, so the plan's read of the restored copy
+    // waits. Meanwhile a writer that the lockout missed opens the reader's withdrawn consent again
+    // on the frozen source. The plan reads the frozen source after the restored copy, so it sees
+    // that change, and both databases stay closed. Read first, as before fix round 5, the frozen
+    // source would have shown the consent as the inventory read it, and the plan would have let
+    // it reopen.
+    const holder = new Client({ connectionString: databaseAt(names.restored) })
+    await holder.connect()
+    let raced: ShellRun
+    try {
+      await holder.query('BEGIN')
+      await holder.query('LOCK TABLE subscribers IN ACCESS EXCLUSIVE MODE')
+      const planning = reconcile(inventoryRun)
+      await waitingFor('relation')
+      await source.query('UPDATE subscriber_consents SET withdrawn_at = NULL WHERE id = $1', [
+        consentId,
+      ])
+      await holder.query('COMMIT')
+      raced = await planning
+    } finally {
+      await holder.end()
+    }
+    expect(raced.status).toBe(0)
+    const racedFiles = await runFiles(runDirectory(raced))
+    expect(racedFiles['summary.txt']).toBe(
+      [
+        `stop: subscriber_consents ["${consentId}"]: not as the inventory read it in the frozen source`,
+        `stop: subscribers ["${reader.id}"]: not as the inventory read it in the restored copy`,
+        'STOP, keep both databases closed: the restored copy changed after the inventory; the frozen source changed after the inventory',
+        '',
+      ].join('\n'),
+    )
+    expect(Object.keys(racedFiles)).not.toContain('plan.sql')
+
+    // Right before a reopen, the reopen check reads the frozen source alone, and stops on the
+    // same change.
+    const refused = await reopenCheck(inventoryRun)
+    expect(refused.status).toBe(0)
+    const refusedFiles = await runFiles(runDirectory(refused))
+    expect(refusedFiles['summary.txt']).toBe(
+      [
+        `stop: subscriber_consents ["${consentId}"]: not as the inventory read it in the frozen source`,
+        'STOP, keep both databases closed: the frozen source changed after the inventory',
+        '',
+      ].join('\n'),
+    )
+
+    // Once the consent is as the inventory read it again, the plan stops on the restored copy
+    // alone, and the reopen check passes: the frozen source holds the privacy records that the
+    // replay cleared. It reads nothing of the restored copy, which still differs from the
+    // inventory, and changes nothing.
+    await source.query('UPDATE subscriber_consents SET withdrawn_at = $2 WHERE id = $1', [
+      consentId,
+      consent.rows[0]?.withdrawn_at,
+    ])
+    const replanned = await reconcile(inventoryRun)
+    expect((await runFiles(runDirectory(replanned)))['summary.txt']).toBe(
+      [
+        `stop: subscribers ["${reader.id}"]: not as the inventory read it in the restored copy`,
+        'STOP, the frozen source may reopen: the restored copy changed after the inventory',
+        '',
+      ].join('\n'),
+    )
+    const passed = await reopenCheck(inventoryRun)
+    expect(passed.status).toBe(0)
+    const passedFiles = await runFiles(runDirectory(passed))
+    expect(passedFiles['summary.txt']).toBe(
+      'Reopen check passed: the frozen source holds the privacy records that the replay cleared\n',
+    )
+    expect(Object.keys(passedFiles)).not.toContain('plan.sql')
+    expect(Object.keys(passedFiles)).not.toContain('restored.current')
+    expect(await subscriberRows(restored)).toEqual(rows)
+    const shown = [listed, raced, refused, replanned, passed]
+      .flatMap((run) => [run.stdout, run.stderr])
+      .concat(
+        Object.values(racedFiles),
+        Object.values(refusedFiles),
+        Object.values(passedFiles),
+        Object.values(await runFiles(runDirectory(listed))),
+      )
+      .join('\n')
+    expect(shown).not.toContain(readers.unsubscribes)
+    expect(shown).not.toContain(hexadecimal(readers.unsubscribes))
+    for (const secret of reader.tokens) expect(shown).not.toContain(secret)
+  }, 180_000)
+
   it('stops at subscriber tables that a down file dropped, and plans nothing', async () => {
     const reader = await confirmedReader(readers.unsubscribes)
     snapshot()
@@ -1298,6 +1438,14 @@ describe('restore reconciliation on PostgreSQL 18', () => {
       stdout: '',
       stderr:
         'restore-reconcile: the inventory verdict is not RECONCILE, so there is nothing to plan\n',
+    })
+    // The stop keeps both databases closed: a reopen check on that inventory never passes.
+    const checked = await reopenCheck(runDirectory(listed) ?? '')
+    expect(checked).toEqual({
+      status: 1,
+      stdout: '',
+      stderr:
+        'restore-reconcile: the inventory ended with neither RECONCILE nor completion, so it cleared nothing that a reopen could rest on\n',
     })
     expect(existsSync(path.join(directory, 'reconcile'))).toBe(false)
     expect(await subscriberRows(restored)).toEqual(rows)
