@@ -34,6 +34,7 @@ import {
   ownerTimeFormatter,
   projectJobView,
   projectRecoveryView,
+  type JobRecords,
   type JobRecordSource,
   type OwnerJobView,
   type OwnerRecoveryView,
@@ -64,6 +65,16 @@ const probeArticleId = 'health-probe'
  * and a shorter one would only report a lock held for 1 to 1.5 seconds as down instead of slow.
  */
 export const databaseProbeStatementTimeoutMs = 1_500
+
+/**
+ * How long PostgreSQL lets each statement of the job-queue probe's reads run, waiting for a lock
+ * included, before it cancels the statement. It is the database probe's limit, for the same
+ * reasons: above the health check's slow mark, so a read that answers late reads as slow, and
+ * under its limit, so a read stalled behind a lock ends, and frees its connection, before the check
+ * stops waiting. It limits each statement, not the read as a whole: the check's own limit, at which
+ * it aborts the read, does that.
+ */
+export const jobQueueProbeStatementTimeoutMs = databaseProbeStatementTimeoutMs
 
 /**
  * The database probe's reads on PostgreSQL. They are the reads a reader page makes, with the same
@@ -155,6 +166,27 @@ export function outboxStoreFor(repository: ContentRepository): OutboxStore {
 /** Where the owner job view reads its jobs in this runtime. */
 export function jobRecordsFor(runtime: Pick<OwnerRuntime, 'repository'>): JobRecordSource {
   return jobRecordSource(runtime.repository, outboxStoreFor(runtime.repository))
+}
+
+/**
+ * The job-queue probe's records, read as the owner job view reads them (`jobRecordsFor`): the
+ * same tables, by the same code, so the check and the view never disagree. On PostgreSQL each
+ * transaction of the read is limited (`withTransactionLimits`). PostgreSQL cancels a statement
+ * that runs past `jobQueueProbeStatementTimeoutMs`, one stalled behind a lock on `articles`
+ * included, and the read then rejects with a `TimeoutError`. When `signal` aborts first, the read
+ * rejects at once. A transaction that fails or is given up closes its connection, and a connection
+ * that comes only after the abort goes back to the pool unused. The owner job view reads with no
+ * such limit.
+ */
+function jobQueueRecords(repository: ContentRepository, signal: AbortSignal): Promise<JobRecords> {
+  const limited =
+    repository instanceof PostgresContentRepository
+      ? repository.withTransactionLimits({
+          signal,
+          statementTimeoutMs: jobQueueProbeStatementTimeoutMs,
+        })
+      : repository
+  return jobRecordsFor({ repository: limited }).read()
 }
 
 /**
@@ -268,19 +300,19 @@ function recoveryProbe(
  * a content transaction. When either read fails, readers cannot load content, so the database
  * check is down, and the site with it. Search runs the PostgreSQL search; the in-memory runtime of
  * owner test mode has none, so it is not configured there. The job queue is read as the owner job
- * view reads it, articles included. When that read fails, only the job queue check is down:
- * whether the site is down is the database check's to say. Email is a development console
- * simulation; its probe never sends and never reports that a production email transport is up.
- * The backup and the restore drill are read from `runs`, by default the runs the operator commands
- * recorded in the database, in one bounded read the two probes share, so the in-memory runtime has
- * neither configured.
+ * view reads it, articles included; on PostgreSQL that read is limited as the database probe's is,
+ * so a lock on a table it reads cannot keep its connections (`jobQueueRecords`). When the read
+ * fails or is cut off, only the job queue check is down: whether the site is down is the database
+ * check's to say. Email is a development console simulation; its probe never sends and never
+ * reports that a production email transport is up. The backup and the restore drill are read from
+ * `runs`, by default the runs the operator commands recorded in the database, in one bounded read
+ * the two probes share, so the in-memory runtime has neither configured.
  */
 export function healthProbesFor(
   runtime: Pick<OwnerRuntime, 'pool' | 'repository'>,
   clock?: Clock,
   runs: OperationRunStore | null = operationRunsFor(runtime),
 ): HealthProbes {
-  const jobs = jobRecordsFor(runtime)
   const latest = runs ? sharedLatestRuns(runs) : null
   const { pool } = runtime
   return {
@@ -297,9 +329,10 @@ export function healthProbesFor(
         },
     email: consoleEmailHealthProbe,
     jobQueue: {
-      run: async () => {
+      run: async (signal) => {
         const now = clock?.now() ?? new Date()
-        return jobQueueFinding(projectJobView(await jobs.read(), { formatTime: String, now }), now)
+        const records = await jobQueueRecords(runtime.repository, signal)
+        return jobQueueFinding(projectJobView(records, { formatTime: String, now }), now)
       },
     },
     restoreDrill: latest

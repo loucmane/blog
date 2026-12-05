@@ -16,6 +16,7 @@ import { createLogger } from './logger'
 import {
   databaseProbeStatementTimeoutMs,
   healthProbesFor,
+  jobQueueProbeStatementTimeoutMs,
   jobRecordsFor,
   operationRunsFor,
   outboxStoreFor,
@@ -101,7 +102,9 @@ function runRows(at: Date, ageMs: number, drill: Partial<Record<string, unknown>
  * runs come as pg answers the store's two-statement read, unless `readRuns` answers instead. Each
  * connection records the statements sent on it and how it went back: `release()` gives it back to
  * the pool and `release(true)` closes it. A statement still running on a closed connection then
- * fails, as pg fails it.
+ * fails, as pg fails it. `query` answers the pool's statements and each connection's; on a
+ * connection it is also given the statement timeout that the open transaction set with SET LOCAL,
+ * which ends with the transaction.
  */
 function answeringPool(
   runs: readonly Record<string, unknown>[] = runRows(new Date(), 60_000),
@@ -110,27 +113,38 @@ function answeringPool(
     { command: 'SELECT', rowCount: runs.length, rows: runs },
   ],
 ) {
-  const query = vi.fn(async (text: string, _values?: readonly unknown[]): Promise<unknown> => {
-    if (text.includes('content_publication_state')) return probeAnswer
-    if (text.includes('article_search_documents')) {
-      return { rowCount: 1, rows: [{ article_id: null, total: 0 }] }
-    }
-    if (text.includes('FROM operation_runs')) return readRuns()
-    return { rowCount: 0, rows: [] }
-  })
+  const query = vi.fn(
+    async (
+      text: string,
+      _values?: readonly unknown[],
+      _transactionLimitMs?: number,
+    ): Promise<unknown> => {
+      if (text.includes('content_publication_state')) return probeAnswer
+      if (text.includes('article_search_documents')) {
+        return { rowCount: 1, rows: [{ article_id: null, total: 0 }] }
+      }
+      if (text.includes('FROM operation_runs')) return readRuns()
+      return { rowCount: 0, rows: [] }
+    },
+  )
   const release = vi.fn()
   const connections: ReturnType<typeof openConnection>[] = []
   function openConnection() {
     const statements: string[] = []
+    let transactionLimitMs: number | undefined
     let close = (_reason: Error) => {}
     const closed = new Promise<never>((_resolve, reject) => {
       close = reject
     })
     closed.catch(() => undefined)
     return {
-      query: (...statement: [text: string, values?: readonly unknown[]]) => {
-        statements.push(statement[0])
-        return Promise.race([query(...statement), closed])
+      query: (text: string, values?: readonly unknown[]) => {
+        statements.push(text)
+        const limit = /^SET LOCAL statement_timeout = '(\d+)ms'$/.exec(text)
+        if (limit) transactionLimitMs = Number(limit[1])
+        const answered = query(text, values, transactionLimitMs)
+        if (text === 'COMMIT' || text === 'ROLLBACK') transactionLimitMs = undefined
+        return Promise.race([answered, closed])
       },
       release: vi.fn((...destroy: [destroy?: boolean]) => {
         release(...destroy)
@@ -151,8 +165,43 @@ function answeringPool(
     connections.filter(({ statements }) =>
       statements.some((text) => text.includes('content_publication_state')),
     )
-  return { connect, connections, pool, probeConnections, query, release, runReads }
+  /** The connections the job queue's reads took: its content read, then its dead letters. */
+  const jobConnections = () =>
+    connections.filter(({ statements }) =>
+      statements.some((text) => /\bFROM outbox_events\b/.test(text)),
+    )
+  return {
+    connect,
+    connections,
+    jobConnections,
+    pool,
+    probeConnections,
+    query,
+    release,
+    runReads,
+  }
 }
+
+/** The limit each transaction of the job-queue probe sets for itself. */
+const jobQueueLimit = `SET LOCAL statement_timeout = '${jobQueueProbeStatementTimeoutMs}ms'`
+
+/** What the owner job view reads on PostgreSQL: one content transaction, then the dead letters. */
+const jobViewReads = [
+  [
+    'BEGIN',
+    'SET CONSTRAINTS ALL DEFERRED',
+    'SELECT * FROM articles ORDER BY id',
+    'SELECT * FROM outbox_events ORDER BY created_at, id',
+    'SELECT * FROM publishing_jobs ORDER BY created_at, id',
+    'COMMIT',
+  ],
+  [
+    'BEGIN',
+    'SET CONSTRAINTS ALL DEFERRED',
+    expect.stringMatching(/FROM outbox_events\s+WHERE status = 'dead_letter'/),
+    'COMMIT',
+  ],
+]
 
 afterEach(() => {
   vi.useRealTimers()
@@ -502,6 +551,169 @@ describe('observability runtime', () => {
         error: expect.objectContaining({ message: 'The database probe had an unexpected answer.' }),
       }),
     ])
+  })
+
+  it('reads the job queue as the owner job view does, every statement in a transaction PostgreSQL limits', async () => {
+    const probed = answeringPool()
+    const viewed = answeringPool()
+
+    const finding = await healthProbesFor({
+      pool: probed.pool,
+      repository: new PostgresContentRepository(probed.pool),
+    }).jobQueue!.run(new AbortController().signal)
+    await jobRecordsFor({ repository: new PostgresContentRepository(viewed.pool) }).read()
+
+    expect(finding).toBeNull()
+    // The owner job view reads as it did, with no limit.
+    expect(viewed.connections.map(({ statements }) => statements)).toEqual(jobViewReads)
+    // The probe sends the same statements, so it reads the same tables and the same columns. Each
+    // of its transactions limits itself first, and it sends nothing outside them.
+    expect(probed.connections.map(({ statements }) => statements)).toEqual(
+      viewed.connections.map(({ statements: [begin, ...rest] }) => [begin, jobQueueLimit, ...rest]),
+    )
+    expect(probed.query).toHaveBeenCalledTimes(
+      probed.connections.flatMap(({ statements }) => statements).length,
+    )
+    // Every read worked, so every connection went back to the pool.
+    for (const { release } of [...probed.connections, ...viewed.connections]) {
+      expect(release).toHaveBeenCalledExactlyOnceWith()
+    }
+  })
+
+  it('has PostgreSQL end a job-queue read stalled behind a lock on articles before the health limit, closing its connection', async () => {
+    vi.useFakeTimers()
+    // A read that answers late is slow; one that stalls is ended before the check stops waiting.
+    expect(defaultHealthSlowMs).toBeLessThan(jobQueueProbeStatementTimeoutMs)
+    expect(jobQueueProbeStatementTimeoutMs).toBeLessThan(defaultHealthTimeoutMs)
+    const { logger, records } = silentLogger()
+    const { connections, jobConnections, pool, query } = answeringPool()
+    const answer = query.getMockImplementation()!
+    let lockHeldMs = Number.POSITIVE_INFINITY
+    // Another session holds `articles`. As PostgreSQL does, every read of it waits for the lock for
+    // `lockHeldMs`, and is cancelled (57014) once it has waited as long as its statement timeout
+    // allows: the one its own message sets, or else its transaction's. Without one it waits for
+    // good.
+    query.mockImplementation((text, values, transactionLimitMs) => {
+      if (!/\bFROM articles\b/.test(text)) return answer(text, values)
+      const limitMs = Number(
+        /statement_timeout = '(\d+)ms'/.exec(text)?.[1] ?? transactionLimitMs ?? Infinity,
+      )
+      return new Promise((resolve, reject) => {
+        if (lockHeldMs < limitMs) setTimeout(() => resolve(answer(text, values)), lockHeldMs)
+        else if (limitMs < Infinity) setTimeout(() => reject(statementCanceled()), limitMs)
+      })
+    })
+    const check = () =>
+      checkHealth(healthProbesFor({ pool, repository: new PostgresContentRepository(pool) }), {
+        elapsed: () => Date.now(),
+        logger,
+      })
+
+    const stalled = check()
+    await vi.advanceTimersByTimeAsync(jobQueueProbeStatementTimeoutMs - 1)
+    const [contentRead, deadLetters] = jobConnections()
+    expect(contentRead?.statements.slice(0, 2)).toEqual(['BEGIN', jobQueueLimit])
+    expect(contentRead?.release).not.toHaveBeenCalled()
+    // The dead letters do not read articles: that read worked, and its connection went back.
+    expect(deadLetters?.release).toHaveBeenCalledExactlyOnceWith()
+    await vi.advanceTimersByTimeAsync(1)
+    // PostgreSQL ended the read half a second before the health limit, and the probe closed its
+    // connection then, so repeated checks cannot use the pool up.
+    expect(contentRead?.release).toHaveBeenCalledExactlyOnceWith(true)
+    const report = await stalled
+
+    // Nothing is left checked out: each connection went back or was closed, once.
+    for (const { release } of connections) expect(release).toHaveBeenCalledOnce()
+    expect(report.status).toBe('down')
+    expect(report.checks).toMatchObject({
+      database: { durationMs: databaseProbeStatementTimeoutMs, reason: 'timeout', status: 'down' },
+      jobQueue: { durationMs: jobQueueProbeStatementTimeoutMs, reason: 'timeout', status: 'down' },
+      search: { status: 'up' },
+    })
+    expect(
+      records
+        .map(({ check, level, message }) => [check, level, message])
+        .sort(([left], [right]) => String(left).localeCompare(String(right))),
+    ).toEqual([
+      ['database', 'warn', 'health.check.timeout'],
+      ['jobQueue', 'warn', 'health.check.timeout'],
+    ])
+
+    // A lock let go within the limit only makes the job queue slow.
+    lockHeldMs = 1_200
+    const slowed = check()
+    await vi.advanceTimersByTimeAsync(lockHeldMs)
+    const slow = await slowed
+
+    expect(jobConnections()).toHaveLength(4)
+    for (const { release } of jobConnections().slice(2)) {
+      expect(release).toHaveBeenCalledExactlyOnceWith()
+    }
+    expect(slow.checks.jobQueue).toEqual({ durationMs: 1_200, reason: 'slow', status: 'degraded' })
+  })
+
+  it('closes the connection of a job-queue read still running when the health check stops waiting, leaving the site’s verdict to the database', async () => {
+    vi.useFakeTimers()
+    const { logger, records } = silentLogger()
+    const { jobConnections, pool, query } = answeringPool()
+    const answer = query.getMockImplementation()!
+    // A read only the job queue makes that never answers, as when PostgreSQL's cancel cannot reach
+    // the site: it runs until its connection is closed, and pg then fails it.
+    query.mockImplementation((text, values) =>
+      text.startsWith('SELECT * FROM publishing_jobs')
+        ? new Promise(() => undefined)
+        : answer(text, values),
+    )
+
+    const checking = checkHealth(
+      healthProbesFor({ pool, repository: new PostgresContentRepository(pool) }),
+      { elapsed: () => Date.now(), logger },
+    )
+    await vi.advanceTimersByTimeAsync(defaultHealthTimeoutMs - 1)
+    const [contentRead] = jobConnections()
+    expect(contentRead?.release).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    const report = await checking
+
+    expect(contentRead?.release).toHaveBeenCalledExactlyOnceWith(true)
+    // Only the job queue is down. Whether the site is down is the database check's to say.
+    expect(report.status).toBe('degraded')
+    expect(report.checks).toMatchObject({
+      database: { status: 'up' },
+      jobQueue: { durationMs: defaultHealthTimeoutMs, reason: 'timeout', status: 'down' },
+      search: { status: 'up' },
+    })
+    expect(records).toEqual([
+      expect.objectContaining({ check: 'jobQueue', message: 'health.check.timeout' }),
+    ])
+  })
+
+  it('gives back unused the connections that come only after the job-queue check stopped waiting', async () => {
+    const { connect, connections, pool } = answeringPool()
+    const opening = connect.getMockImplementation()!
+    const opened: (() => void)[] = []
+    connect.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          opened.push(() => resolve(opening()))
+        }),
+    )
+    const stop = new AbortController()
+
+    const reading = healthProbesFor({
+      pool,
+      repository: new PostgresContentRepository(pool),
+    }).jobQueue!.run(stop.signal)
+    stop.abort()
+    for (const open of opened) open()
+
+    await expect(reading).rejects.toBe(stop.signal.reason)
+    // Its content read and its dead letters each asked for one, and each goes back unused.
+    expect(connections).toEqual([
+      expect.objectContaining({ statements: [] }),
+      expect.objectContaining({ statements: [] }),
+    ])
+    for (const { release } of connections) expect(release).toHaveBeenCalledExactlyOnceWith()
   })
 
   it('reports a stale, failed, off-target or never-run backup and drill as degraded, never down', async () => {

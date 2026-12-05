@@ -981,13 +981,74 @@ class PostgresContentTransaction implements ContentTransaction {
 const missingPublicationVersion =
   'The publication version is missing. Apply the content migrations.'
 
+/**
+ * What limits each transaction of a repository from `withTransactionLimits`: for a caller that
+ * must not hold a pooled connection past a deadline of its own, such as a health probe.
+ */
+export interface TransactionLimits {
+  /** When it aborts, a transaction still running rejects at once with its reason. */
+  readonly signal: AbortSignal
+  /**
+   * How long PostgreSQL lets each statement of a transaction run, waiting for a lock included,
+   * before it cancels the statement: a whole number of milliseconds above 0.
+   */
+  readonly statementTimeoutMs: number
+}
+
+/** PostgreSQL's query_canceled, which ends a statement that ran past its statement_timeout. */
+const queryCanceled = '57014'
+
+/** Why a limited transaction gave up: named as the reason of an `AbortSignal.timeout` signal is. */
+function statementTimedOut(): DOMException {
+  return new DOMException(
+    'PostgreSQL cancelled a statement that ran past its time limit.',
+    'TimeoutError',
+  )
+}
+
+/**
+ * Settles as `work` does, unless `signal`, which has not aborted yet, aborts first: it then
+ * rejects with the abort reason at once, and whatever `work` still delivers is dropped.
+ */
+function unlessAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason)
+    signal.addEventListener('abort', stop, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
+  })
+}
+
 export class PostgresContentRepository implements ContentRepository {
   private lockedClient: ExclusivePostgresSession | undefined
+  private limits: TransactionLimits | undefined
 
   constructor(
     private readonly pool: Pool,
     private readonly createExclusiveClient?: (configuration: ClientConfig) => Client,
   ) {}
+
+  /**
+   * This repository on the same pool, with each of its transactions limited by `limits`; this
+   * repository's own transactions are unchanged. A limited transaction runs as `transaction` does,
+   * on a pooled connection of its own, and first sets its own `statement_timeout` with SET LOCAL,
+   * which ends with the transaction, so the connection keeps its own setting. PostgreSQL cancels a
+   * statement that runs longer, one waiting for a lock included, and the transaction then rejects
+   * with a `TimeoutError`. When `limits.signal` aborts, a transaction still running rejects at once
+   * with the abort reason, and a connection that comes only after that goes back to the pool
+   * unused. A transaction that fails or is given up closes its connection rather than handing it
+   * back, since a statement may still be running on it, and PostgreSQL rolls the transaction back.
+   * Only transactions are limited: `readPublicationVersion` reads as this repository's does.
+   */
+  withTransactionLimits(limits: TransactionLimits): PostgresContentRepository {
+    // Work under an exclusive lock runs on the lock's own session, with limits of its own.
+    if (this.lockedClient) throw new Error('Exclusive repository work cannot take other limits.')
+    if (!Number.isSafeInteger(limits.statementTimeoutMs) || limits.statementTimeoutMs <= 0) {
+      throw new RangeError('A statement time limit is a whole number of milliseconds above 0.')
+    }
+    const repository = new PostgresContentRepository(this.pool, this.createExclusiveClient)
+    repository.limits = limits
+    return repository
+  }
 
   async tryExclusive<T>(
     key: string,
@@ -1050,27 +1111,13 @@ export class PostgresContentRepository implements ContentRepository {
   async transactionOnConnection<T>(
     work: (transaction: ContentTransaction, connection: PostgresQueries) => Promise<T>,
   ): Promise<T> {
+    if (this.limits) return this.limitedTransaction(this.limits, work)
     const pooledClient = this.lockedClient ? undefined : await this.pool.connect()
     const client: PostgresQueries = this.lockedClient ?? pooledClient!
     try {
       // Refresh server-side limits against the remaining run time before each transaction.
       await this.lockedClient?.configure()
-      await client.query('BEGIN')
-      await client.query('SET CONSTRAINTS ALL DEFERRED')
-      const transaction = new PostgresContentTransaction(client)
-      const result = await work(transaction, client)
-      if (transaction.publicationChanged) {
-        // Run last, so the counter's row lock comes after every other lock this change needs and
-        // is held only until the commit.
-        const advanced = await client.query(
-          'UPDATE content_publication_state SET version = version + 1 WHERE id = 1',
-        )
-        if (advanced.rowCount !== 1) throw new Error(missingPublicationVersion)
-      }
-      // Publication bookkeeping can wait on a row lock AFTER the callback's deadline check.
-      this.lockedClient?.check()
-      await client.query('COMMIT')
-      return result
+      return await this.inTransaction(client, work)
     } catch (error) {
       if (this.lockedClient) await this.lockedClient.cleanup('ROLLBACK')
       else await client.query('ROLLBACK')
@@ -1078,5 +1125,61 @@ export class PostgresContentRepository implements ContentRepository {
     } finally {
       pooledClient?.release()
     }
+  }
+
+  /** `transactionOnConnection` within `limits`, as `withTransactionLimits` describes. */
+  private async limitedTransaction<T>(
+    { signal, statementTimeoutMs }: TransactionLimits,
+    work: (transaction: ContentTransaction, connection: PostgresQueries) => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted()
+    const connection = await this.pool.connect()
+    if (signal.aborted) {
+      // Given up while it waited for its connection: hand it back without a statement.
+      connection.release()
+      signal.throwIfAborted()
+    }
+    let result: T
+    try {
+      result = await unlessAborted(signal, this.inTransaction(connection, work, statementTimeoutMs))
+    } catch (error) {
+      // A statement may still be running: close the connection, which ends the transaction.
+      connection.release(true)
+      throw postgresCode(error) === queryCanceled ? statementTimedOut() : error
+    }
+    connection.release()
+    return result
+  }
+
+  /**
+   * Runs `work` in one transaction on `client`, from BEGIN to COMMIT. With `statementTimeoutMs`,
+   * PostgreSQL cancels any statement of the transaction that runs longer. A failure is left to the
+   * caller, whose connection it is.
+   */
+  private async inTransaction<T>(
+    client: PostgresQueries,
+    work: (transaction: ContentTransaction, connection: PostgresQueries) => Promise<T>,
+    statementTimeoutMs?: number,
+  ): Promise<T> {
+    await client.query('BEGIN')
+    if (statementTimeoutMs !== undefined) {
+      // SET LOCAL ends with the transaction: the connection keeps its own setting.
+      await client.query(`SET LOCAL statement_timeout = '${statementTimeoutMs}ms'`)
+    }
+    await client.query('SET CONSTRAINTS ALL DEFERRED')
+    const transaction = new PostgresContentTransaction(client)
+    const result = await work(transaction, client)
+    if (transaction.publicationChanged) {
+      // Run last, so the counter's row lock comes after every other lock this change needs and
+      // is held only until the commit.
+      const advanced = await client.query(
+        'UPDATE content_publication_state SET version = version + 1 WHERE id = 1',
+      )
+      if (advanced.rowCount !== 1) throw new Error(missingPublicationVersion)
+    }
+    // Publication bookkeeping can wait on a row lock AFTER the callback's deadline check.
+    this.lockedClient?.check()
+    await client.query('COMMIT')
+    return result
   }
 }
