@@ -86,3 +86,19 @@ The Codex review of `398f3f3` (blog-mcnj) said HOLD on two P2s, both fixed in `c
   - The page lists the failing and inconclusive outcomes, including a `429` without `Retry-After`, which comes from something other than the application.
 - **Remote proxy:** when the proxy runs on another host, the application's port must accept connections only from that proxy, because a direct client can name any address.
 - **Tests:** the docs tests passed 29, and the shell blocks parse under bash.
+
+## 2026-12-05 — review round 2 fix (coordinator)
+
+The delta review of `0a269f9` (blog-7a6c) said HOLD on two P2s. A probe made only of requests cannot attribute counting:
+- a CDN can answer its own `429` with `Retry-After`;
+- a second network's `400` can come from an expired bucket (`Retry-After` is rounded up) or from a route that drops the headers.
+
+**The change:** the check no longer presents the probe as proof.
+- **The gate is the effective proxy configuration:** `nginx -T` or `caddy adapt` must show both headers replaced on every route to the application, plus the backend restriction for a remote proxy.
+- **The probe is supporting evidence:**
+  - ten `400`s, then a `429` with the application's own body, is "consistent with" the configuration check;
+  - eleven `400`s is a definite failure;
+  - any other `429` is inconclusive;
+  - the second-network step is replaced by a note on why it cannot settle a shared bucket.
+
+**Tests:** the docs tests passed 29, and the shell block parses.
