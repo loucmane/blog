@@ -31,7 +31,7 @@ docker run --rm --read-only --network magazine \
 
 The image uses a production Node runtime, so its migration command requires the explicit `--environment production` flag on apply. The same guard applies when rehearsing this image with an isolated database. Confirm the database target before applying.
 
-Start the application separately. The image starts Next.js as the `node` user. Use a read-only container filesystem and mount `/tmp` as writable tmpfs for Next's disposable cache. Terminate HTTPS at the host proxy and bind the app port to loopback if the proxy runs on that host.
+Start the application separately. The image starts Next.js as the `node` user. Use a read-only container filesystem and mount `/tmp` as writable tmpfs for Next's disposable cache. Terminate HTTPS at the host proxy and bind the app port to loopback if the proxy runs on that host. The proxy must [set the client address headers](#set-the-client-address-at-the-proxy) on every request.
 
 ```sh
 docker run --detach --name magazine --read-only --network magazine \
@@ -41,6 +41,39 @@ docker run --detach --name magazine --read-only --network magazine \
 ```
 
 The image health check calls `/api/health`. Before directing traffic, check the same endpoint through the proxy, verify the revision file against the release, and verify published content, RSS, sitemap, owner access and the scheduler using the settings for that environment.
+
+### Set the client address at the proxy
+
+The application's abuse limits count requests per client network: subscription requests, rejected preview requests and rejected internal credentials ([authorization and rate limits](../security/authorization-and-rate-limits.md)). They read that network from `X-Real-IP`, or else from the first `X-Forwarded-For` entry, and trust whatever arrives. Vercel sets both headers itself. In front of this container or Node server, the proxy must set them; otherwise a client can name any address in them, and so start a fresh allowance with every request or spend another network's.
+
+So on every request, the proxy must replace both headers, so that nothing the client sent in them reaches the application: `X-Real-IP` becomes the address of the client connected to the proxy, and `X-Forwarded-For` that same address alone. Never append to the client's `X-Forwarded-For`.
+
+In nginx, `proxy_set_header` replaces the client's header of the same name. Put both lines in every block that holds a `proxy_pass`: a block with any `proxy_set_header` of its own inherits none from the blocks around it.
+
+```nginx
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+Do not use `$proxy_add_x_forwarded_for`: it appends to the client's value, and the application reads the first entry. Other proxies need the same effect: replace, never append. Caddy, for example, replaces `X-Forwarded-For` by default but passes the client's `X-Real-IP` through, so its `reverse_proxy` needs `header_up X-Real-IP {remote_host}`. If a CDN or load balancer sits in front of the proxy, the connected client is that hop: take the client address from the header it sets, and only on requests that come from its own addresses.
+
+**Check the proxy** whenever its configuration changes, including each switch of its upstream. Send eleven subscription requests through it, each naming a different forged address. The form allows ten requests per network in ten minutes and counts each request before it reads the body. It refuses the empty body below with `400`, so nothing is written and no email is sent. Each application process counts on its own, so check while the proxy sends to a single one. Set `site` to the canonical HTTPS origin, which is the application's `MAGAZINE_RUNTIME_SITE_URL`; the form refuses any other `Origin`.
+
+```sh
+site='https://<canonical-host>'
+for n in 1 2 3 4 5 6 7 8 9 10 11; do
+  curl --silent --output /dev/null --write-out '%{http_code}\n' --request POST \
+    --header "Origin: $site" --header 'Content-Type: application/json' \
+    --header "X-Real-IP: 198.51.100.$n" --header "X-Forwarded-For: 198.51.100.$n" \
+    --data '{}' "$site/api/subscriptions"
+done
+```
+
+**Pass:** the last line is `429`: the application counted all eleven requests against one network, not against the forged addresses. The lines before it are `400`, the answer to an empty body, unless your network had already spent part of its allowance. Your network then cannot use the form for up to ten minutes. To confirm that the network counted is yours and not one the proxy names for every client, run the same commands within those ten minutes from another network, such as a laptop on a phone's mobile data. Its first line must be `400` again; a `429` there means every client shares one allowance.
+
+**Fail:** eleven `400` lines mean the application took each forged address for the client's. Correct the proxy and check again. `403` means `site` is not the application's origin, and `503` means subscriptions have no database.
+
+The check cannot show whether the proxy also replaced `X-Forwarded-For`: the application reads that header only when `X-Real-IP` names no address. Confirm that line in the proxy's configuration.
 
 ## Run the local portability smoke
 
