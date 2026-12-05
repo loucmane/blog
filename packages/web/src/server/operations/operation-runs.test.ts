@@ -14,6 +14,7 @@ import { defaultHealthTimeoutMs } from '../observability/health'
 import {
   backupFinding,
   backupRun,
+  clockSkewAllowanceMs,
   failedRestoreDrillRun,
   InMemoryOperationRunStore,
   operationRun,
@@ -279,20 +280,47 @@ describe('operation runs', () => {
     })
   })
 
-  it('reports the latest run of each kind by when it finished, from memory', async () => {
+  it('reports the latest run of each kind in the order the runs were recorded, from memory', async () => {
     const store = new InMemoryOperationRunStore()
     expect(await store.latest()).toEqual({ backup: null, restoreDrill: null })
 
     const newer = backup({ finishedAt: ago(hour) })
-    const sameTimeLater = backup({ failureReason: 'operation_failed', outcome: 'failed' })
+    const olderRecordedLater = backup({ finishedAt: ago(2 * hour), startedAt: ago(3 * hour) })
     await store.record(newer)
-    await store.record(backup({ finishedAt: ago(2 * hour), startedAt: ago(3 * hour) }))
     await store.record(drill())
     expect(await store.latest()).toEqual({ backup: newer, restoreDrill: drill() })
-    // Of runs that finished together, the one recorded later is the latest.
-    await store.record(sameTimeLater)
-    expect((await store.latest()).backup).toEqual(sameTimeLater)
+    // The run recorded last is the latest, whatever its times say.
+    await store.record(olderRecordedLater)
+    expect(await store.latest()).toEqual({ backup: olderRecordedLater, restoreDrill: drill() })
+    // A run the store refuses changes nothing.
     await expect(store.record(backup({ rpoMs: 1 }))).rejects.toThrow(OperationRunError)
+    expect((await store.latest()).backup).toEqual(olderRecordedLater)
+  })
+
+  it('keeps a failure recorded after future-dated successes as the latest run, and reports it', async () => {
+    // While its clock read 2027-01-01, the backup host recorded a backup and a drill that worked.
+    const ahead = Date.parse('2027-01-01T00:00:00.000Z')
+    const dated = (milliseconds: number) => new Date(ahead + milliseconds).toISOString()
+    const futureBackup = backup({ finishedAt: dated(hour), startedAt: dated(0) })
+    const futureDrill = drill({ finishedAt: dated(hour), startedAt: dated(0) })
+    const store = new InMemoryOperationRunStore()
+    await store.record(futureBackup)
+    await store.record(futureDrill)
+    expect(await store.latest()).toEqual({ backup: futureBackup, restoreDrill: futureDrill })
+    // Alone, they are not up: their age cannot be known.
+    expect(backupFinding(futureBackup, now)).toBe('clock_ahead')
+    expect(restoreDrillFinding(futureDrill, now)).toBe('clock_ahead')
+    expect([runAgeMs(futureBackup, now), runAgeMs(futureDrill, now)]).toEqual([null, null])
+
+    // After the clock is corrected, the backup and the drill fail, and are recorded after them.
+    const failedBackup = backup({ failureReason: 'checksum_mismatch', outcome: 'failed' })
+    const failedDrill = drill({ failureReason: 'export_invalid', outcome: 'failed' })
+    await store.record(failedBackup)
+    await store.record(failedDrill)
+    expect(await store.latest()).toEqual({ backup: failedBackup, restoreDrill: failedDrill })
+    expect(backupFinding(failedBackup, now)).toBe('last_run_failed')
+    expect(restoreDrillFinding(failedDrill, now)).toBe('last_run_failed')
+    expect([runAgeMs(failedBackup, now), runAgeMs(failedDrill, now)]).toEqual([hour + 60_000, day])
   })
 
   it('writes and reads runs in PostgreSQL with parameters only, and checks rows read back', async () => {
@@ -342,7 +370,9 @@ describe('operation runs', () => {
     expect(query).toHaveBeenCalledOnce()
     const [text] = query.mock.calls[0]!
     expect(text).toMatch(/^SET LOCAL statement_timeout = '1000ms';\n\(SELECT /)
-    expect(text.match(/ORDER BY finished_at DESC, id DESC LIMIT 1/g)).toHaveLength(2)
+    // Each kind's latest run is the one recorded last, never the one its caller dated last.
+    expect(text.match(/ORDER BY id DESC LIMIT 1\)/g)).toHaveLength(2)
+    expect(text).not.toMatch(/ORDER BY [^)]*(started_at|finished_at)/)
     expect(release).toHaveBeenCalledExactlyOnceWith()
     expect(latestRunsStatementTimeoutMs).toBeLessThan(latestRunsTimeoutMs)
     expect(latestRunsTimeoutMs).toBeLessThan(defaultHealthTimeoutMs)
@@ -603,6 +633,82 @@ describe('operation runs', () => {
     expect(runAgeMs(null, now)).toBeNull()
     // A run recorded by a clock slightly ahead is not older than now.
     expect(runAgeMs(backup({ finishedAt: ago(-5_000), startedAt: ago(-5_000) }), now)).toBe(0)
+  })
+
+  it('reports a run that worked but is dated too far ahead of the clock as clock_ahead, with no age', () => {
+    expect(clockSkewAllowanceMs).toBe(5 * 60_000)
+    // A backup's age counts from its start, a drill's from its finish.
+    // A backup whose finish, the latest time it carries, is `milliseconds` ahead of now; it started a
+    // minute earlier.
+    const backupAhead = (milliseconds: number, overrides: Partial<OperationRun> = {}) =>
+      backup({
+        finishedAt: ago(-milliseconds),
+        startedAt: ago(-milliseconds + 60_000),
+        ...overrides,
+      })
+    const drillAhead = (milliseconds: number, overrides: Partial<OperationRun> = {}) =>
+      drill({ finishedAt: ago(-milliseconds), startedAt: ago(-milliseconds + hour), ...overrides })
+
+    // Within the allowance a run counts as just recorded.
+    expect(runAgeMs(backupAhead(clockSkewAllowanceMs), now)).toBe(0)
+    expect(runAgeMs(drillAhead(clockSkewAllowanceMs), now)).toBe(0)
+    expect(backupFinding(backupAhead(clockSkewAllowanceMs), now)).toBeNull()
+    expect(restoreDrillFinding(drillAhead(clockSkewAllowanceMs), now)).toBeNull()
+    // Past it, by a millisecond or by a year, its age is not known and it is never up.
+    for (const ahead of [clockSkewAllowanceMs + 1, 365 * day]) {
+      expect(runAgeMs(backupAhead(ahead), now)).toBeNull()
+      expect(runAgeMs(drillAhead(ahead), now)).toBeNull()
+      expect(backupFinding(backupAhead(ahead), now)).toBe('clock_ahead')
+      expect(restoreDrillFinding(drillAhead(ahead), now)).toBe('clock_ahead')
+    }
+
+    // What a run's outcome or measurements say comes first: they do not depend on the clock.
+    expect(
+      backupFinding(backupAhead(day, { failureReason: 'missing_object', outcome: 'failed' }), now),
+    ).toBe('last_run_failed')
+    expect(
+      restoreDrillFinding(
+        drillAhead(day, { failureReason: 'export_invalid', outcome: 'failed' }),
+        now,
+      ),
+    ).toBe('last_run_failed')
+    expect(
+      restoreDrillFinding(drillAhead(day, { rtoMs: recoveryTargets.rtoMilliseconds + 1 }), now),
+    ).toBe('targets_missed')
+    // A failure dated ahead has no age either: it is never reported as 0 old.
+    expect(
+      runAgeMs(backupAhead(day, { failureReason: 'missing_object', outcome: 'failed' }), now),
+    ).toBeNull()
+
+    // A backup is aged from its start, but a finish recorded further ahead than the allowance shows
+    // the clock ran ahead, so its start cannot be trusted either (review blog-iu99): a backup that
+    // started an hour ago and finished an hour ahead is clock_ahead, not 1 hour old and up.
+    const finishedAhead = backup({ finishedAt: ago(-hour), startedAt: ago(hour) })
+    expect([runAgeMs(finishedAhead, now), backupFinding(finishedAhead, now)]).toEqual([
+      null,
+      'clock_ahead',
+    ])
+    // A finish within the allowance is still credible, and the backup is aged from its start.
+    const finishedJustAhead = backup({
+      finishedAt: ago(-(clockSkewAllowanceMs - 1_000)),
+      startedAt: ago(hour),
+    })
+    expect([runAgeMs(finishedJustAhead, now), backupFinding(finishedJustAhead, now)]).toEqual([
+      hour,
+      null,
+    ])
+    // A failure still takes precedence over the clock.
+    expect(
+      backupFinding(
+        backup({
+          failureReason: 'missing_object',
+          finishedAt: ago(-hour),
+          outcome: 'failed',
+          startedAt: ago(hour),
+        }),
+        now,
+      ),
+    ).toBe('last_run_failed')
   })
 
   it('tells a fresh drill from a stale, failed, off-target or missing one', () => {

@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { InMemoryContentRepository } from '../content/in-memory-repository'
+import {
+  clockSkewAllowanceMs,
+  InMemoryOperationRunStore,
+  type OperationRun,
+} from '../operations/operation-runs'
 import {
   checkHealth,
   defaultHealthSlowMs,
@@ -9,6 +15,7 @@ import {
   type HealthProbes,
 } from './health'
 import { createLogger } from './logger'
+import { healthProbesFor } from './runtime'
 
 const up: HealthProbe = { run: async () => undefined }
 
@@ -239,12 +246,13 @@ describe('health checks', () => {
     })
   })
 
-  it('never lets a missing, failed or unreadable backup or drill take the site down', async () => {
+  it('never lets a missing, failed, future-dated or unreadable backup or drill take the site down', async () => {
     const { logger } = capturingLogger()
 
     for (const backup of [
       { run: async () => 'last_run_failed' as const },
       { run: async () => ({ finding: 'never_run' as const }) },
+      { run: async () => ({ finding: 'clock_ahead' as const }) },
       { run: () => Promise.reject(new Error('relation "operation_runs" does not exist')) },
     ]) {
       const report = await checkHealth(
@@ -259,6 +267,70 @@ describe('health checks', () => {
         status: 'degraded',
       })
     }
+  })
+
+  it('reports a backup and drill that failed after future-dated successes, and never reports a future-dated run as up', async () => {
+    const { logger, records } = capturingLogger()
+    const now = new Date('2026-12-05T12:00:00.000Z')
+    const hour = 3_600_000
+    const at = (fromNowMs: number) => new Date(now.valueOf() + fromNowMs).toISOString()
+    const run = (overrides: Partial<OperationRun> & Pick<OperationRun, 'kind'>): OperationRun => ({
+      failureReason: null,
+      finishedAt: at(-hour),
+      outcome: 'succeeded',
+      rpoMs: overrides.kind === 'backup' ? null : 2 * hour,
+      rtoMs: overrides.kind === 'backup' ? null : 600_000,
+      startedAt: at(-2 * hour),
+      ...overrides,
+    })
+    const runs = new InMemoryOperationRunStore()
+    const report = async () => {
+      const probes = healthProbesFor(
+        { pool: null, repository: new InMemoryContentRepository() },
+        { now: () => now },
+        runs,
+      )
+      const { checks, status } = await checkHealth(probes, { elapsed: () => 0, logger })
+      return { backup: checks.backup, restoreDrill: checks.restoreDrill, status }
+    }
+
+    // While its clock read 2027-01-01, the backup host recorded a backup and a drill that worked.
+    const ahead = Date.parse('2027-01-01T00:00:00.000Z') - now.valueOf()
+    for (const kind of ['backup', 'restore-drill'] as const) {
+      await runs.record(run({ finishedAt: at(ahead + hour), kind, startedAt: at(ahead) }))
+    }
+    // Their age cannot be known, so neither check is up or reports an age.
+    expect(await report()).toEqual({
+      backup: { durationMs: 0, reason: 'clock_ahead', status: 'degraded' },
+      restoreDrill: { durationMs: 0, reason: 'clock_ahead', status: 'degraded' },
+      status: 'degraded',
+    })
+
+    // After the clock is corrected, the backup and the drill fail, recorded after those runs.
+    await runs.record(
+      run({ failureReason: 'checksum_mismatch', kind: 'backup', outcome: 'failed' }),
+    )
+    await runs.record(
+      run({ failureReason: 'export_invalid', kind: 'restore-drill', outcome: 'failed' }),
+    )
+    expect(await report()).toEqual({
+      backup: { ageMs: 2 * hour, durationMs: 0, reason: 'last_run_failed', status: 'degraded' },
+      restoreDrill: { ageMs: hour, durationMs: 0, reason: 'last_run_failed', status: 'degraded' },
+      status: 'degraded',
+    })
+
+    // Runs that finished ahead by no more than the allowance count as just recorded.
+    const skew = clockSkewAllowanceMs
+    await runs.record(run({ finishedAt: at(skew), kind: 'backup', startedAt: at(skew - 60_000) }))
+    await runs.record(
+      run({ finishedAt: at(skew), kind: 'restore-drill', startedAt: at(skew - hour) }),
+    )
+    expect(await report()).toEqual({
+      backup: { ageMs: 0, durationMs: 0, status: 'up' },
+      restoreDrill: { ageMs: 0, durationMs: 0, status: 'up' },
+      status: 'ok',
+    })
+    expect(records).toEqual([])
   })
 
   it('logs a failing probe, redacted, under the correlation id, and keeps its error out of the report', async () => {

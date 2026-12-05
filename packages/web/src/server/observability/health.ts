@@ -17,9 +17,9 @@ export type HealthCheckName = (typeof healthCheckNames)[number]
 
 /**
  * `degraded` works but needs a look: slow, holding jobs that wait too long or need attention, or a
- * backup or restore drill that is missing, failed, out of date or missed its targets. `down` does
- * not work: it failed or did not answer in time. `not_configured` is neither: this site has not
- * set the subsystem up.
+ * backup or restore drill that is missing, failed, out of date, dated ahead of the site's clock or
+ * missed its targets. `down` does not work: it failed or did not answer in time. `not_configured`
+ * is neither: this site has not set the subsystem up.
  */
 export type HealthCheckStatus =
   'configured_for_development' | 'degraded' | 'down' | 'not_configured' | 'up'
@@ -31,6 +31,7 @@ export type OverallHealthStatus = 'degraded' | 'down' | 'ok'
  */
 export type HealthReason =
   | 'backlog'
+  | 'clock_ahead'
   | 'last_run_failed'
   | 'misconfigured'
   | 'needs_attention'
@@ -44,14 +45,25 @@ export type HealthReason =
  * What a probe that answered can report as wrong. The job queue holds jobs that need attention
  * (`needs_attention`) or wait too long (`backlog`). A backup or restore drill was never recorded
  * (`never_run`), its latest run failed (`last_run_failed`), the drill missed a recovery target
- * (`targets_missed`), or the run is older than allowed (`stale`).
+ * (`targets_missed`), or the run is older than allowed (`stale`). A run that worked can also be
+ * dated too far ahead: the time its age counts from is later than the site's clock by more than a
+ * few minutes, so how old it is cannot be known (`clock_ahead`).
  */
 export type HealthFinding =
-  'backlog' | 'last_run_failed' | 'needs_attention' | 'never_run' | 'stale' | 'targets_missed'
+  | 'backlog'
+  | 'clock_ahead'
+  | 'last_run_failed'
+  | 'needs_attention'
+  | 'never_run'
+  | 'stale'
+  | 'targets_missed'
 
 /** A probe's answer when it can also say how old the state it read is. */
 export interface HealthObservation {
-  /** How old the state the probe read is, in milliseconds; absent when nothing was recorded. */
+  /**
+   * How old the state the probe read is, in milliseconds; absent when nothing was recorded or its
+   * age is not known.
+   */
   readonly ageMs?: number
   readonly finding: HealthFinding | null
 }
@@ -60,7 +72,8 @@ export interface HealthCheckResult {
   /**
    * How old the state the check read is, in whole milliseconds: since the latest backup started,
    * which bounds the age of its snapshot, and since the latest restore drill finished. Absent for
-   * every other check and when nothing was recorded.
+   * every other check, when nothing was recorded, and when that time is later than the site's clock
+   * by more than a few minutes, so the age is not known.
    */
   readonly ageMs?: number
   /** How long the check took; absent for a subsystem that is not configured. */
