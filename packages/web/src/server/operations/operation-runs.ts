@@ -242,12 +242,15 @@ export function runAgeFrom(run: OperationRun): string {
 /**
  * How old a run is, in whole milliseconds and never negative: since a backup started, or since a
  * drill finished (`runAgeFrom`). A run dated ahead of `now` by at most `clockSkewAllowanceMs` is 0
- * old. Null for none, and for a run dated further ahead: its age is not known (`clock_ahead`).
+ * old. Null for none, and for a run that carries any time further ahead: its age is not known
+ * (`clock_ahead`). A run never finishes before it starts, so its finish is the latest time it
+ * carries. A backup that started an hour ago but finished an hour ahead was recorded by a clock that
+ * ran ahead, so its start is no more credible than its finish.
  */
 export function runAgeMs(run: OperationRun | null, now: Date): number | null {
   if (run === null) return null
-  const ageMs = Math.round(now.valueOf() - Date.parse(runAgeFrom(run)))
-  return ageMs < -clockSkewAllowanceMs ? null : Math.max(0, ageMs)
+  if (Date.parse(run.finishedAt) - now.valueOf() > clockSkewAllowanceMs) return null
+  return Math.max(0, Math.round(now.valueOf() - Date.parse(runAgeFrom(run))))
 }
 
 /**
@@ -274,7 +277,7 @@ export function recoveryTimeMet(run: OperationRun): boolean | null {
 }
 
 /**
- * What is wrong with the latest backup: none was recorded; it failed; it worked, but it started
+ * What is wrong with the latest backup: none was recorded; it failed; it worked, but it finished
  * more than `clockSkewAllowanceMs` later than `now`, so its age is not known; or it started longer
  * ago than the recovery point target. A backup takes its snapshot after it starts, so once a
  * restore from it would lose more than the target allows, it is reported stale, however recently

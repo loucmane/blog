@@ -319,9 +319,9 @@ describe('health checks', () => {
       status: 'degraded',
     })
 
-    // Runs dated ahead by no more than the allowance count as just recorded.
+    // Runs that finished ahead by no more than the allowance count as just recorded.
     const skew = clockSkewAllowanceMs
-    await runs.record(run({ finishedAt: at(skew + 60_000), kind: 'backup', startedAt: at(skew) }))
+    await runs.record(run({ finishedAt: at(skew), kind: 'backup', startedAt: at(skew - 60_000) }))
     await runs.record(
       run({ finishedAt: at(skew), kind: 'restore-drill', startedAt: at(skew - hour) }),
     )

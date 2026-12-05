@@ -721,7 +721,7 @@ describe('owner view of backups and restore drills', () => {
       lastRun: backup,
       measurements: [],
       nextStep: `Ask your maintainer to check the clock of the machine that runs the backups, then take a new backup, as ${recoveryRunbook} describes.`,
-      summary: `The last backup worked, but its record says it started at <${at(24 * 60)}>, which is later than now. The site cannot tell how old it is.`,
+      summary: `The last backup worked, but its record says it finished at <${at(24 * 60)}>, which is later than now. The site cannot tell how old it is.`,
       title: 'Backup',
     })
     expect(view.restoreDrill).toMatchObject({

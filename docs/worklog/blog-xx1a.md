@@ -142,3 +142,18 @@ No full suite was run, as the brief asks.
 
   No migration. The `operation_runs_latest_idx` index may go unused; that is a possible later cleanup.
 - **Host gates, Node 24.18.0:** static passed (typecheck, lint, format:check); contract passed 29; unit with coverage passed 3,104; `pnpm test:content:integration` passed 118/118, including the new clock-correction case. Browser suites were not run, because HQ's timing window is open; CI runs the build.
+
+## 2026-12-05 — review round 1 fix (coordinator)
+
+The Codex review of `0281afd` (blog-iu99) said HOLD. A backup recorded as started an hour ago and finished an hour ahead reported `up` with an age of one hour, because the skew check read only the start, which is where a backup's age counts from. A finish ahead of the site's clock shows the clock ran ahead, so the start cannot be trusted either.
+
+- **The change:**
+  - `runAgeMs` now returns no age (`clock_ahead`) when the run's finish, the latest time a run carries since it never finishes before it starts, is more than `clockSkewAllowanceMs` ahead. A backup with credible times is still aged from its start. A failure and a missed target still take precedence.
+  - The owner copy for a backup names the finish time.
+  - The docs say a run is `clock_ahead` when it finished more than five minutes ahead.
+- **Tests:**
+  - the review's case (start an hour ago, finish an hour ahead) is `clock_ahead`;
+  - a finish just within the allowance is still aged from the start;
+  - a failed run with a future finish stays `last_run_failed`;
+  - `backupAhead` and the health test's allowance case now place the finish at the offset.
+- **Checks:** `operation-runs.test.ts`, `jobs.test.ts`, `health.test.ts` and `runtime.test.ts` passed 64 on one worker; eslint and tsc are clean. The full host gates wait for HQ's END (host hold).

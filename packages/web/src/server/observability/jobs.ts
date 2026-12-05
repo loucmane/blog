@@ -482,7 +482,8 @@ function backupSummary(
   // A backup saves the site as it was just after it started, so its age counts from its start.
   const started = formatTime(run.startedAt)
   if (finding === 'clock_ahead') {
-    return `The last backup worked, but its record says it started at ${started}, which is later than now. The site cannot tell how old it is.`
+    // Its finish is the latest time it carries, and the one that runs ahead.
+    return `The last backup worked, but its record says it finished at ${formatTime(run.finishedAt)}, which is later than now. The site cannot tell how old it is.`
   }
   if (finding === 'stale') {
     return `The last backup started at ${started} and worked, but that is more than ${count(recoveryPointHours, 'hour')} ago.`

@@ -402,8 +402,8 @@ that recorded a failure code this one does not know. Unless the database itself 
 site is still only degraded. The in-memory owner test runtime has no database, so both checks
 are `not_configured` there.
 
-The backup check is `up` when the latest backup succeeded and started within the 24-hour
-recovery point target, at most five minutes ahead of the site's clock. The drill check is `up`
+The backup check is `up` when the latest backup succeeded, started within the 24-hour
+recovery point target, and finished at most five minutes ahead of the site's clock. The drill check is `up`
 when the latest drill passed with both recovery targets met and finished within 35 days, at
 most five minutes ahead of the site's clock. That cadence is the monthly drill plus a few days'
 slack. These limits are code constants (`recoveryTargets`, `restoreDrillCadenceMs` and
@@ -420,7 +420,7 @@ drill that missed its targets, is reported as such even when it is dated ahead, 
 | `restoreDrill` | `last_run_failed` | The latest drill failed for a reason other than its recovery targets. | Follow [Responding To A Failed Drill](#responding-to-a-failed-drill), then rerun into new targets. |
 | `restoreDrill` | `targets_missed` | The latest drill missed the 24-hour RPO or the four-hour RTO, or no longer meets them. | Correct the backup cadence (`rpo_exceeded`) or the restore path (`rto_exceeded`), then rerun the drill. |
 | `restoreDrill` | `stale` | The latest drill finished more than 35 days ago. | Run this month's drill. |
-| either | `clock_ahead` | The latest run worked, but the time its age counts from (a backup's start, a drill's finish) is more than five minutes later than the site's clock. A clock that ran ahead dated it, so how old the run is cannot be known, and `ageMs` is left out. | Compare the clock of the host that ran the command with the site's, and correct the one that is wrong. Then run a new backup or drill: the run recorded after the correction becomes the latest. |
+| either | `clock_ahead` | The latest run worked, but it finished more than five minutes later than the site's clock. A run never finishes before it starts, so its finish is the latest time it carries; a backup is still aged from its start when its times are credible. A clock that ran ahead dated it, so how old the run is cannot be known, and `ageMs` is left out. | Compare the clock of the host that ran the command with the site's, and correct the one that is wrong. Then run a new backup or drill: the run recorded after the correction becomes the latest. |
 | either, `down` | `timeout` | The read of the runs did not finish in time. | Check the database's load and any long-held lock on `operation_runs`. |
 | either, `down` | `unavailable` | The runs could not be read, or that kind's latest stored row does not follow migration 0011. | Apply migration 0011 if it is missing. Otherwise read the logged `health.check.failed` error and inspect that kind's latest row in `operation_runs`. |
 

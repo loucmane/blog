@@ -638,10 +638,12 @@ describe('operation runs', () => {
   it('reports a run that worked but is dated too far ahead of the clock as clock_ahead, with no age', () => {
     expect(clockSkewAllowanceMs).toBe(5 * 60_000)
     // A backup's age counts from its start, a drill's from its finish.
+    // A backup whose finish, the latest time it carries, is `milliseconds` ahead of now; it started a
+    // minute earlier.
     const backupAhead = (milliseconds: number, overrides: Partial<OperationRun> = {}) =>
       backup({
-        finishedAt: ago(-milliseconds - 60_000),
-        startedAt: ago(-milliseconds),
+        finishedAt: ago(-milliseconds),
+        startedAt: ago(-milliseconds + 60_000),
         ...overrides,
       })
     const drillAhead = (milliseconds: number, overrides: Partial<OperationRun> = {}) =>
@@ -678,10 +680,35 @@ describe('operation runs', () => {
       runAgeMs(backupAhead(day, { failureReason: 'missing_object', outcome: 'failed' }), now),
     ).toBeNull()
 
-    // A backup is dated by its start: one that started in time is aged from it, however far ahead
-    // its finish was recorded.
-    const finishedAhead = backup({ finishedAt: ago(-day), startedAt: ago(hour) })
-    expect([runAgeMs(finishedAhead, now), backupFinding(finishedAhead, now)]).toEqual([hour, null])
+    // A backup is aged from its start, but a finish recorded further ahead than the allowance shows
+    // the clock ran ahead, so its start cannot be trusted either (review blog-iu99): a backup that
+    // started an hour ago and finished an hour ahead is clock_ahead, not 1 hour old and up.
+    const finishedAhead = backup({ finishedAt: ago(-hour), startedAt: ago(hour) })
+    expect([runAgeMs(finishedAhead, now), backupFinding(finishedAhead, now)]).toEqual([
+      null,
+      'clock_ahead',
+    ])
+    // A finish within the allowance is still credible, and the backup is aged from its start.
+    const finishedJustAhead = backup({
+      finishedAt: ago(-(clockSkewAllowanceMs - 1_000)),
+      startedAt: ago(hour),
+    })
+    expect([runAgeMs(finishedJustAhead, now), backupFinding(finishedJustAhead, now)]).toEqual([
+      hour,
+      null,
+    ])
+    // A failure still takes precedence over the clock.
+    expect(
+      backupFinding(
+        backup({
+          failureReason: 'missing_object',
+          finishedAt: ago(-hour),
+          outcome: 'failed',
+          startedAt: ago(hour),
+        }),
+        now,
+      ),
+    ).toBe('last_run_failed')
   })
 
   it('tells a fresh drill from a stale, failed, off-target or missing one', () => {
