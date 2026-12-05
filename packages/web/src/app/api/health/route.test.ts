@@ -32,8 +32,9 @@ function permissionDenied() {
 
 /**
  * A PostgreSQL runtime whose pool refuses every statement that `refused` accepts with the error
- * `refusal` makes, and answers the backup and restore-drill read with `runs`, as pg answers that
- * two-statement read.
+ * `refusal` makes. It answers the database probe's read of the publication version and one article,
+ * and the backup and restore-drill read with `runs`, as pg answers those messages: one result per
+ * statement.
  */
 function postgresRuntime(
   refused: (text: string) => boolean,
@@ -42,7 +43,13 @@ function postgresRuntime(
 ) {
   const query = vi.fn(async (text: string) => {
     if (refused(text)) throw refusal()
-    if (text.includes('content_publication_state')) return { rowCount: 1, rows: [{ version: '1' }] }
+    if (text.includes('content_publication_state')) {
+      return [
+        { command: 'SET', rowCount: null, rows: [] },
+        { command: 'SELECT', rowCount: 1, rows: [{ version: '1' }] },
+        { command: 'SELECT', rowCount: 0, rows: [] },
+      ]
+    }
     if (text.includes('article_search_documents')) {
       return { rowCount: 1, rows: [{ article_id: null, total: 0 }] }
     }

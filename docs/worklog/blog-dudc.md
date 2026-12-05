@@ -140,3 +140,129 @@ I did not edit these files. They are outside the write set, and the brief reserv
   - the route comment is updated.
 - **Host gates, Node 24.18.0:** static passed (typecheck, lint, format:check); contract passed 29; unit with coverage passed 3,111; `pnpm test:content:integration` passed 118/118.
 - **Container smoke** (`~/scratch/blog-dudc/container-smoke.sh`): the image was built from this tree and run through `container-smoke.mjs` on a fresh `blog-container-smoke` project. Every step passed (image config and revision label, migrations, `/api/health` against migrated PostgreSQL, served revision, published article, RSS, sitemap, owner sign-in and the unconfigured drain). The project was removed.
+
+## 2026-12-05 — Fix round 1 (Codex review `blog-mhon`: HOLD on one P2)
+
+- **Start.** `pwd` was this worktree and `git log -1` was `9ff39e8`, as the brief requires. The review is `/home/loucmane/scratch/blog-dudc/review-r1.md`.
+- **The P2.** The article read added in `9ff39e8` ran through `repository.transaction` with no server-side limit.
+  - Stalled behind a lock on `articles`, it ignored the probe's abort signal, and its pooled connection stayed checked out after `/api/health` had answered 503.
+  - Repeated checks could therefore use up the pool of eight (`owner/runtime.ts:82`). The cleanup that held the connection is `postgres-content-repository.ts:1053`.
+  - The publication-version read (`readPublicationVersion`, on `pool.query`) had the same unbounded shape.
+- **Write set.** Every edit is inside the admitted write set: `runtime.ts`, `runtime.test.ts`, the health `route.test.ts` and this worklog. `health.ts`, `route.ts`, `container-smoke.mjs` and its test are unchanged. No commit, push or PR was made.
+
+### What changed (`runtime.ts`)
+
+- **One bounded message on PostgreSQL** (`databaseProbeReads`, `runtime.ts:68-78`). It follows `latestRuns` (`postgres-operation-runs.ts:62`):
+
+  ```sql
+  SET LOCAL statement_timeout = '1500ms';
+  SELECT version FROM content_publication_state WHERE id = 1;
+  SELECT * FROM articles WHERE id = 'health-probe'
+  ```
+
+  - **One implicit transaction.** The statements go in one simple-protocol message, so they share one implicit transaction. `SET LOCAL` limits these reads alone and ends with them, so the pooled connection keeps its own setting. The reads cost one round trip.
+  - **The reader path's statements.** The first read is `readPublicationVersion`'s statement. The second selects `*` from `articles`, as `getArticleBySlug` and `listArticles` do, so the privileges match.
+  - **The id is written in.** A simple-protocol message takes no parameters, so the constant `health-probe` is part of the SQL. It has no quote, and the comment on `probeArticleId` (`:46-56`) says it must stay that way.
+  - **The answer is checked.** `checkProbeAnswer` (`:106-120`) requires three results and a version that is a whole number of at least 0. That is the check `readPublicationVersion` makes, and the error message is the same. An answer of any other shape fails as "unexpected answer".
+- **The connection** (`readAsReaderPages`, `:122-146`), taken with `pool.connect()`:
+  - **Cancelled at the limit.** When PostgreSQL cancels a read at the limit (57014), the probe closes the connection (`release(true)`) and throws a `TimeoutError`. The check is then `down` with `timeout`, as for the runs read.
+  - **Other failures.** Any other failure, a 42501 for example, also closes the connection and keeps its error. The check is `down` with `unavailable`.
+  - **The abort signal.** The probe now honours it. When the health check stops waiting at 2 s while the read is still running, the probe rejects at once and closes the connection. This covers what the server-side limit cannot: a slow checkout before the read, or a cancel that cannot reach the site.
+  - **A late connection.** One that comes only after the abort goes back to the pool unused, and no statement is sent on it.
+  - **Success.** A read that works gives its connection back with `release()`.
+- **The limit** (`databaseProbeStatementTimeoutMs = 1_500`, `:58-66`). It is exported for the tests.
+  - It is above `defaultHealthSlowMs` (1 s). So a database that answers in 1 to 1.5 s still reads as `slow`: degraded, answered with 200, as `route.ts` documents.
+  - It is under `defaultHealthTimeoutMs` (2 s). So a read stalled behind a lock is cancelled, and its connection closed, about half a second before the health check gives up.
+  - `latestRunsStatementTimeoutMs` (1 s) was not reused. At 1 s, a database that answers in 1 to 2 s would turn from slow into down.
+  - PostgreSQL 13 and later apply `statement_timeout` to each statement of a simple-protocol message separately; the project runs `postgres:18.4`. If both reads were slow, the probe's own abort at 2 s still closes the connection.
+- **No `lock_timeout`.** The statement limit already ends a lock wait at 1.5 s.
+  - A shorter lock timeout would end it sooner only by reporting a lock held for 1 to 1.5 s as down instead of slow. Readers wait through such a lock.
+  - So it would not make the lock-wait case meaningfully faster without breaking the split between slow and down. The comment on the constant says so.
+- **The in-memory runtime is unchanged.** With no pool, the probe still calls `readPublicationVersion()` and then `getArticle` in a content transaction (`:288-297`).
+- **The doc.** The `healthProbesFor` comment (`:262-277`) says how each runtime is read.
+
+### Tests
+
+- **`runtime.test.ts`:**
+  - **`answeringPool`** (`:98-155`) hands out a new connection per request.
+    - Each records the statements sent on it, and whether it went back with `release()` or `release(true)`.
+    - A statement still running when its connection is closed then fails, as pg fails it.
+    - The pool answers the probe's message with pg's three results.
+  - **Healthy** (`:268`): the probe sends exactly `probeReads`, once, on one connection, and gives it back.
+  - **42501** (`:300`): the message is refused and the connection is closed. The rest is as before.
+  - **New, the lock** (`:342`). The stand-in acts as PostgreSQL does: the probe's message waits for a lock held for `lockHeldMs`. It is cancelled with 57014 after the `statement_timeout` its own text sets, and with no `SET LOCAL` it never ends.
+    - **Held throughout:** nothing is closed at 1,499 ms. At 1,500 ms the connection is closed, before the 2 s limit. The database is `down` with `timeout` and a `durationMs` of 1,500, and one warning is logged.
+    - **Held for 1,200 ms:** the database is `degraded` with `slow`, the site is degraded, and the connection is given back.
+    - It also pins the order: slow mark < statement limit < health limit.
+  - **New, cut off** (`:402`): a read that never answers is still running at 1,999 ms. At 2,000 ms the connection is closed and the check is `timeout`. pg's late failure of the closed read is not left unhandled.
+  - **New, a late connection** (`:436`): a connection that comes after the abort is given back unused, with no statement. The probe rejects with the abort reason.
+  - **New, wrong answers** (`:460`): a missing version row, and one result instead of three, each give `down` with `unavailable` and log their own message. The connection is given back.
+  - The old test "times the database check out when its article read does not answer" is replaced by the cut-off test. That test checks the same timeout and also the connection.
+- **`route.test.ts`:** `postgresRuntime` (`:33-70`) answers the probe's message with three results. Every route test passes unchanged, including the 503 for a role refused `articles`.
+- **`health.test.ts` and `container-smoke.test.mjs`** are unchanged and pass.
+
+### Check results (worker, Node 24.18.0 by absolute path, two workers)
+
+| Check | Result |
+| --- | --- |
+| Baseline at `9ff39e8`: the four files | 46 passed. |
+| After the change: the same four files | 49 passed: one test replaced, four new. |
+| Mutation M1: no `SET LOCAL` | 3 failed: the lock test (nothing closed at 1.5 s) and the two message pins. |
+| M2: the read not raced with the abort | 1 failed: the cut-off test (nothing closed at 2 s). |
+| M3: 57014 not mapped to `TimeoutError` | 1 failed: the lock test (`unavailable` instead of `timeout`). |
+| M4: a late connection not given back | 1 failed: the late-connection test. |
+| M5: the answer not checked | 1 failed: the wrong-answers test. |
+| M6: the article read dropped from the message | 3 failed, the route's 503 test among them. `response.ok` was true, the audit's symptom. |
+| `tsc --noEmit` for `packages/web/tsconfig.json` and for `tsconfig.test.json` | Passed. The route types from the lane's `next typegen` were current; no route changed. |
+| ESLint, `--max-warnings 0`, on the three touched code files | Passed. |
+| `prettier --check` on the three touched code files | Passed. `prettier --write` first reflowed `runtime.test.ts`. |
+| `git diff --check` | Passed. |
+
+Every mutation was reverted, and the final run is the 49 above. No full suite was run, as the brief asks.
+
+### Integration case for the coordinator to run by hand
+
+- **Why it is not in this round.** There is no PostgreSQL here. Every `*.integration.test.ts` file, existing or new, is outside the write set, so, as the brief says, this round has the unit tests only.
+- **The case.** Add it to a new `packages/web/src/server/database/health-probe.integration.test.ts`, or to `operation-runs.integration.test.ts`. Set it up as that file does (`:36-52`): a schema per test, an `admin` pool with `max: 1`, an app pool with `-c search_path=<schema>`, then `applyContentMigrations`. Give the app pool an `application_name` so its sessions can be told apart.
+  1. A `holder` session from `admin` runs `BEGIN`, then `LOCK TABLE "<schema>".articles IN ACCESS EXCLUSIVE MODE`.
+  2. Run only the database probe, built by `healthProbesFor({ pool, repository }, undefined, null)`, through `checkHealth` with every other check set to null.
+     - Do not run the full probe set. The job-queue probe also reads `articles`, with no limit, and keeps its connection (follow-up 1), so the connection checks below would fail because of it.
+  3. Expect `database` to be `down` with `timeout`, with `databaseProbeStatementTimeoutMs` ≤ `durationMs` < `defaultHealthTimeoutMs`. The status is `down`.
+  4. While the lock is still held, check four things:
+     - `pool.waitingCount` is 0;
+     - `pool.totalCount === pool.idleCount`, so no client is checked out;
+     - waiting with `vi.waitFor`, no ungranted lock on `<schema>.articles` remains in `pg_locks`, because PostgreSQL ended the read (as `operation-runs.integration.test.ts:222-255` checks for `operation_runs`);
+     - no session with the app pool's `application_name` is `idle in transaction` in `pg_stat_activity`.
+  5. `ROLLBACK` and release the holder. The same probe then reports `database` `up`.
+  6. On a pool with `max: 1`, `SHOW statement_timeout` gives the same value before and after a probe, as `operation-runs.integration.test.ts:262-279` checks for the runs read.
+- **Also for the host**, as after the lane:
+  - `pnpm test:content:integration`: `operation-runs.integration.test.ts:176` and `:218` expect `database` `up`, now through the new message;
+  - the container smoke;
+  - the browser suite. Its in-memory path is unchanged.
+
+### Follow-ups
+
+1. **The job-queue probe has the same failure mode, and predates blog-dudc.**
+   - Its read (`jobs.ts:143-156`) lists every article in `repository.transaction`, with no server-side limit, and it ignores the probe's abort signal.
+   - While another session holds `articles` in `ACCESS EXCLUSIVE` mode, each health check therefore keeps one more pooled connection after `/api/health` has answered. The image checks every 5 s (`Dockerfile:57`), so a lock held for about 40 s uses up the pool of eight.
+   - Bounding it needs `jobs.ts` and `postgres-content-repository.ts`, which are outside this write set. It wants its own bead.
+2. **Pending connection requests (minor, also older).**
+   - The probe's `pool.connect()` cannot be withdrawn. A check that gives up while the pool is exhausted leaves one queued request, and that request gives its connection back unused when it is served.
+   - The runs store shares one request per pool (`pooledConnection`, `postgres-operation-runs.ts:123`). That helper is outside the write set.
+3. **Superseded in this worklog.** Fix round 1 replaces these earlier statements for the PostgreSQL runtime:
+   - the reasons in section 1 for using the content port rather than SQL on the pool;
+   - section 3's statement that the version read has no server-side limit;
+   - the first proposal under "Follow-ups and proposals", which is now done.
+
+## 2026-12-05 — coordinator host verification of fix round 1
+
+- **Manual integration case** (a temporary `zz-coordinator-health-probe.integration.test.ts`, run once against the Compose PostgreSQL 18, then deleted; not committed):
+  - with `articles` held `ACCESS EXCLUSIVE` by another session, the database probe alone reports `down` with `timeout`, after at least `databaseProbeStatementTimeoutMs` and before the health limit;
+  - while the lock is still held, the pool has 0 waiting and every client idle, `pg_locks` shows no ungranted lock on `articles`, and no app session is `idle in transaction`;
+  - after `ROLLBACK`, the probe reports `up`;
+  - `SHOW statement_timeout` is unchanged after a probe on a one-connection pool.
+
+  The case passed.
+- **Host gates, Node 24.18.0:** static passed (typecheck, lint, format:check); contract passed 29; unit with coverage passed 3,114; `pnpm test:content:integration` passed 118/118.
+- **Container smoke:** every step passed again.
+- **Follow-up filed:** **blog-tzxo** (P2). The job-queue probe's unbounded article read, found by the worker, needs `jobs.ts` and `postgres-content-repository.ts`, outside this write set.

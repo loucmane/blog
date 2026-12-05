@@ -1,3 +1,5 @@
+import type { Pool } from 'pg'
+
 import type { Clock, ContentRepository } from '../content/ports'
 import { PostgresContentRepository } from '../database/postgres-content-repository'
 import { PostgresOperationRunStore } from '../database/postgres-operation-runs'
@@ -48,9 +50,100 @@ const probeSearch = { limit: 1, offset: 0, query: 'health' }
  * any reader page. The probe looks one article up by primary key, which the primary key's index
  * serves, so the read stays cheap however many articles there are and returns at most one row. It
  * selects every column, as the reader's reads do, so it needs the same privileges. Whether an
- * article has this id does not matter.
+ * article has this id does not matter. The PostgreSQL read writes the id into its SQL, so it stays
+ * a constant without quotes.
  */
 const probeArticleId = 'health-probe'
+
+/**
+ * How long PostgreSQL lets each read of the database probe run, waiting for a lock included,
+ * before it cancels the read. It is above the health check's slow mark (`defaultHealthSlowMs`),
+ * so a database that answers late reads as slow, not down, and under its limit
+ * (`defaultHealthTimeoutMs`), so a read stalled behind a lock ends, and frees its connection,
+ * before the check stops waiting. No `lock_timeout` is set: this limit already ends a lock wait,
+ * and a shorter one would only report a lock held for 1 to 1.5 seconds as down instead of slow.
+ */
+export const databaseProbeStatementTimeoutMs = 1_500
+
+/**
+ * The database probe's reads on PostgreSQL. They are the reads a reader page makes, with the same
+ * columns, so they need the same privileges: the publication version, which also proves the
+ * content migrations ran, then one article by primary key. The statements go in one
+ * simple-protocol message, so they share one implicit transaction: SET LOCAL limits these reads
+ * alone, the connection keeps its own setting, and the reads cost one round trip. Such a message
+ * takes no parameters, so the article's id, a constant, is written in.
+ */
+const databaseProbeReads = `SET LOCAL statement_timeout = '${databaseProbeStatementTimeoutMs}ms';
+SELECT version FROM content_publication_state WHERE id = 1;
+SELECT * FROM articles WHERE id = '${probeArticleId}'`
+
+/** As `PostgresContentRepository.readPublicationVersion` says when the version row is missing. */
+const missingPublicationVersion =
+  'The publication version is missing. Apply the content migrations.'
+
+/** PostgreSQL's query_canceled, which ends a statement that ran past its statement_timeout. */
+function statementTimedOut(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === '57014'
+}
+
+/** Why the database probe gave up: named as the reason of an `AbortSignal.timeout` signal is. */
+function databaseReadTimedOut(): DOMException {
+  return new DOMException('The database did not answer its health probe in time.', 'TimeoutError')
+}
+
+/**
+ * Settles as `work` does, unless `signal` aborts first: it then rejects with the abort reason at
+ * once, and whatever `work` still delivers is dropped.
+ */
+function unlessAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason)
+    signal.addEventListener('abort', stop, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
+  })
+}
+
+/**
+ * Checks pg's answer to `databaseProbeReads`, one result per statement: the publication version
+ * must be a whole number of at least 0, as `readPublicationVersion` requires. The article read only
+ * has to run; whether it finds the article does not matter.
+ */
+function checkProbeAnswer(answer: unknown): void {
+  if (!Array.isArray(answer) || answer.length !== 3) {
+    throw new Error('The database probe had an unexpected answer.')
+  }
+  const [, versionRead] = answer as readonly {
+    readonly rows?: readonly { readonly version?: unknown }[]
+  }[]
+  const version = Number(versionRead?.rows?.[0]?.version)
+  if (!Number.isSafeInteger(version) || version < 0) throw new Error(missingPublicationVersion)
+}
+
+/**
+ * Reads PostgreSQL as a reader page does (`databaseProbeReads`), on one pooled connection, while
+ * `signal` has not aborted. A read that PostgreSQL ended at `databaseProbeStatementTimeoutMs`
+ * rejects with a `TimeoutError`. When `signal` aborts first, the read rejects at once and closes
+ * its connection, whose statement may still be running; a connection that comes only after that
+ * goes back to the pool unused. Either way the probe holds no connection once the health check
+ * stops waiting.
+ */
+async function readAsReaderPages(pool: Pool, signal: AbortSignal): Promise<void> {
+  const connection = await pool.connect()
+  if (signal.aborted) {
+    connection.release()
+    signal.throwIfAborted()
+  }
+  let answer: unknown
+  try {
+    answer = await unlessAborted(signal, connection.query(databaseProbeReads))
+  } catch (error) {
+    // A read that failed or was cut off may still be running: close its connection.
+    connection.release(true)
+    throw statementTimedOut(error) ? databaseReadTimedOut() : error
+  }
+  connection.release()
+  checkProbeAnswer(answer)
+}
 
 /** The outbox store over a content store: PostgreSQL's, or the in-memory one in owner test mode. */
 export function outboxStoreFor(repository: ContentRepository): OutboxStore {
@@ -169,15 +262,18 @@ function recoveryProbe(
 /**
  * The health probes of a runtime, built for one health request. The database is read as a reader
  * page reads it: the publication version, which also proves the content migrations ran, then one
- * article (`probeArticleId`) in a content transaction. When either read fails, readers cannot
- * load content, so the database check is down, and the site with it. Search runs the PostgreSQL
- * search; the in-memory runtime of owner test mode has none, so it is not configured there. The
- * job queue is read as the owner job view reads it, articles included. When that read fails, only
- * the job queue check is down: whether the site is down is the database check's to say. Email is
- * a development console simulation; its probe never sends and never reports that a production
- * email transport is up. The backup and the restore drill are read from `runs`, by default the
- * runs the operator commands recorded in the database, in one bounded read the two probes share,
- * so the in-memory runtime has neither configured.
+ * article (`probeArticleId`). On PostgreSQL both reads go in one message that PostgreSQL ends
+ * within the check's limit, on a connection the probe gives up when the check stops waiting
+ * (`readAsReaderPages`); the in-memory runtime of owner test mode reads its store, the article in
+ * a content transaction. When either read fails, readers cannot load content, so the database
+ * check is down, and the site with it. Search runs the PostgreSQL search; the in-memory runtime of
+ * owner test mode has none, so it is not configured there. The job queue is read as the owner job
+ * view reads it, articles included. When that read fails, only the job queue check is down:
+ * whether the site is down is the database check's to say. Email is a development console
+ * simulation; its probe never sends and never reports that a production email transport is up.
+ * The backup and the restore drill are read from `runs`, by default the runs the operator commands
+ * recorded in the database, in one bounded read the two probes share, so the in-memory runtime has
+ * neither configured.
  */
 export function healthProbesFor(
   runtime: Pick<OwnerRuntime, 'pool' | 'repository'>,
@@ -189,14 +285,16 @@ export function healthProbesFor(
   const { pool } = runtime
   return {
     backup: latest ? recoveryProbe(latest, clock, ({ backup }) => backup, backupFinding) : null,
-    database: {
-      run: async () => {
-        await runtime.repository.readPublicationVersion()
-        await runtime.repository.transaction((transaction) =>
-          transaction.getArticle(probeArticleId),
-        )
-      },
-    },
+    database: pool
+      ? { run: (signal) => readAsReaderPages(pool, signal) }
+      : {
+          run: async () => {
+            await runtime.repository.readPublicationVersion()
+            await runtime.repository.transaction((transaction) =>
+              transaction.getArticle(probeArticleId),
+            )
+          },
+        },
     email: consoleEmailHealthProbe,
     jobQueue: {
       run: async () => {
