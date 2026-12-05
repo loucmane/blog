@@ -41,6 +41,17 @@ import type { Logger } from './logger'
 /** The search a probe runs: one result of an ordinary word, which every search path can serve. */
 const probeSearch = { limit: 1, offset: 0, query: 'health' }
 
+/**
+ * The article the database probe reads. `articles` is the table every reader page reads: the
+ * front page, a section, an author and a topic list it, and a story page looks its story up in it
+ * by slug. A role that can read the publication version but not articles therefore cannot load
+ * any reader page. The probe looks one article up by primary key, which the primary key's index
+ * serves, so the read stays cheap however many articles there are and returns at most one row. It
+ * selects every column, as the reader's reads do, so it needs the same privileges. Whether an
+ * article has this id does not matter.
+ */
+const probeArticleId = 'health-probe'
+
 /** The outbox store over a content store: PostgreSQL's, or the in-memory one in owner test mode. */
 export function outboxStoreFor(repository: ContentRepository): OutboxStore {
   return repository instanceof PostgresContentRepository
@@ -156,14 +167,17 @@ function recoveryProbe(
 }
 
 /**
- * The health probes of a runtime, built for one health request. The database answers with its
- * publication version, one query that also proves the content migrations ran. Search runs the
- * PostgreSQL search; the in-memory runtime of owner test mode has none, so it is not configured
- * there. The job queue is read as the owner job view reads it. Email is a development console
- * simulation; its probe never sends and never reports that a production email transport is up.
- * The backup and the restore drill are read from `runs`, by default the runs the operator commands
- * recorded in the database, in one bounded read the two probes share, so the in-memory runtime
- * has neither configured.
+ * The health probes of a runtime, built for one health request. The database is read as a reader
+ * page reads it: the publication version, which also proves the content migrations ran, then one
+ * article (`probeArticleId`) in a content transaction. When either read fails, readers cannot
+ * load content, so the database check is down, and the site with it. Search runs the PostgreSQL
+ * search; the in-memory runtime of owner test mode has none, so it is not configured there. The
+ * job queue is read as the owner job view reads it, articles included. When that read fails, only
+ * the job queue check is down: whether the site is down is the database check's to say. Email is
+ * a development console simulation; its probe never sends and never reports that a production
+ * email transport is up. The backup and the restore drill are read from `runs`, by default the
+ * runs the operator commands recorded in the database, in one bounded read the two probes share,
+ * so the in-memory runtime has neither configured.
  */
 export function healthProbesFor(
   runtime: Pick<OwnerRuntime, 'pool' | 'repository'>,
@@ -178,6 +192,9 @@ export function healthProbesFor(
     database: {
       run: async () => {
         await runtime.repository.readPublicationVersion()
+        await runtime.repository.transaction((transaction) =>
+          transaction.getArticle(probeArticleId),
+        )
       },
     },
     email: consoleEmailHealthProbe,

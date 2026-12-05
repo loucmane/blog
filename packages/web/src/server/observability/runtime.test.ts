@@ -26,6 +26,14 @@ const now = new Date('2026-11-03T12:00:00.000Z')
 const minute = 60_000
 const hour = 60 * minute
 
+/** The database probe's article read, as `PostgresContentRepository` sends it. */
+const probeArticleRead = 'SELECT * FROM articles WHERE id = $1'
+
+/** PostgreSQL's refusal of a table the role holds no privilege on. */
+function permissionDenied(table: string) {
+  return Object.assign(new Error(`permission denied for table ${table}`), { code: '42501' })
+}
+
 function silentLogger() {
   const records: Record<string, unknown>[] = []
   const logger = createLogger({
@@ -206,7 +214,7 @@ describe('observability runtime', () => {
     expect(stalled.checks.jobQueue).toMatchObject({ reason: 'backlog', status: 'degraded' })
   })
 
-  it('checks PostgreSQL with its publication version, one small search and the job queue', async () => {
+  it('checks PostgreSQL with its publication version, one article, one small search and the job queue', async () => {
     const { pool, query, runReads } = answeringPool()
     const { logger, records } = silentLogger()
 
@@ -235,6 +243,77 @@ describe('observability runtime', () => {
     expect(query.mock.calls.map(([text]) => text)).toContain(
       'SELECT version FROM content_publication_state WHERE id = 1',
     )
+    // One article by primary key: at most one row, whatever the size of the table.
+    expect(query.mock.calls.filter(([text]) => text === probeArticleRead)).toEqual([
+      [probeArticleRead, ['health-probe']],
+    ])
+  })
+
+  it('reports the database down when its role reads the publication version but not articles', async () => {
+    const { pool, query } = answeringPool()
+    const answer = query.getMockImplementation()!
+    query.mockImplementation(async (text, values) => {
+      if (/\bFROM articles\b/.test(text)) throw permissionDenied('articles')
+      return answer(text, values)
+    })
+    const { logger, records } = silentLogger()
+
+    const report = await checkHealth(
+      healthProbesFor({ pool, repository: new PostgresContentRepository(pool) }),
+      { elapsed: () => 0, logger },
+    )
+
+    expect(query).toHaveBeenCalledWith('SELECT version FROM content_publication_state WHERE id = 1')
+    expect(query).toHaveBeenCalledWith(probeArticleRead, ['health-probe'])
+    expect(report.status).toBe('down')
+    expect(report.checks).toEqual({
+      backup: { ageMs: expect.any(Number), durationMs: 0, status: 'up' },
+      database: { durationMs: 0, reason: 'unavailable', status: 'down' },
+      email: { durationMs: 0, status: 'configured_for_development' },
+      // The job queue reads articles too and keeps its own verdict: the database's takes the site
+      // down.
+      jobQueue: { durationMs: 0, reason: 'unavailable', status: 'down' },
+      restoreDrill: { ageMs: expect.any(Number), durationMs: 0, status: 'up' },
+      search: { durationMs: 0, status: 'up' },
+    })
+    expect([...records].sort((a, b) => String(a.check).localeCompare(String(b.check)))).toEqual([
+      expect.objectContaining({
+        check: 'database',
+        error: expect.objectContaining({
+          code: '42501',
+          message: 'permission denied for table articles',
+        }),
+        message: 'health.check.failed',
+      }),
+      expect.objectContaining({ check: 'jobQueue', message: 'health.check.failed' }),
+    ])
+  })
+
+  it('times the database check out when its article read does not answer, as for the version', async () => {
+    vi.useFakeTimers()
+    const { logger, records } = silentLogger()
+    const { pool, query } = answeringPool()
+    const answer = query.getMockImplementation()!
+    query.mockImplementation((text, values) =>
+      text === probeArticleRead ? new Promise(() => undefined) : answer(text, values),
+    )
+
+    const checking = checkHealth(
+      healthProbesFor({ pool, repository: new PostgresContentRepository(pool) }),
+      { elapsed: () => Date.now(), logger },
+    )
+    await vi.advanceTimersByTimeAsync(defaultHealthTimeoutMs)
+    const report = await checking
+
+    expect(report.status).toBe('down')
+    expect(report.checks).toMatchObject({
+      database: { durationMs: defaultHealthTimeoutMs, reason: 'timeout', status: 'down' },
+      jobQueue: { status: 'up' },
+      search: { status: 'up' },
+    })
+    expect(records).toEqual([
+      expect.objectContaining({ check: 'database', message: 'health.check.timeout' }),
+    ])
   })
 
   it('reports a stale, failed, off-target or never-run backup and drill as degraded, never down', async () => {

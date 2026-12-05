@@ -162,6 +162,22 @@ describe('portable container smoke', () => {
     expect(options.docker.mock.calls.slice(-3).every(([args]) => args[1] === 'rm')).toBe(true)
   })
 
+  it('stops at the health stage, before seeding, while the health check reports the site down', async () => {
+    const { options, routes } = fixture()
+    // What /api/health answers when the application role cannot read articles.
+    routes.set('/api/health', () =>
+      Response.json(
+        { status: 'down', checks: { database: { reason: 'unavailable', status: 'down' } } },
+        { status: 503 },
+      ),
+    )
+    await expect(runContainerSmoke(options)).rejects.toThrow(
+      /^Wait for application health: GET \/api\/health returned HTTP 503; expected 200\.$/,
+    )
+    expect(options.fetcher.mock.calls.map(([url]) => url.pathname)).toEqual(['/api/health'])
+    expect(options.docker.mock.calls.slice(-3).every(([args]) => args[1] === 'rm')).toBe(true)
+  })
+
   it('stops on a failed migration and withholds the underlying command output', async () => {
     const { options, imageMetadata } = fixture()
     options.docker
