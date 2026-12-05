@@ -31,7 +31,7 @@ docker run --rm --read-only --network magazine \
 
 The image uses a production Node runtime, so its migration command requires the explicit `--environment production` flag on apply. The same guard applies when rehearsing this image with an isolated database. Confirm the database target before applying.
 
-Start the application separately. The image starts Next.js as the `node` user. Use a read-only container filesystem and mount `/tmp` as writable tmpfs for Next's disposable cache. Terminate HTTPS at the host proxy and bind the app port to loopback if the proxy runs on that host.
+Start the application separately. The image starts Next.js as the `node` user. Use a read-only container filesystem and mount `/tmp` as writable tmpfs for Next's disposable cache. Terminate HTTPS at the host proxy and bind the app port to loopback if the proxy runs on that host. When the proxy runs on another host, the application's port must accept connections only from that proxy, for example with a firewall rule or a private network that nothing else can reach: a client that reaches the application directly can name any address in the headers below. The proxy must [set the client address headers](#set-the-client-address-at-the-proxy) on every request.
 
 ```sh
 docker run --detach --name magazine --read-only --network magazine \
@@ -41,6 +41,53 @@ docker run --detach --name magazine --read-only --network magazine \
 ```
 
 The image health check calls `/api/health`. Before directing traffic, check the same endpoint through the proxy, verify the revision file against the release, and verify published content, RSS, sitemap, owner access and the scheduler using the settings for that environment.
+
+### Set the client address at the proxy
+
+The application's abuse limits count requests per client network: subscription requests, rejected preview requests and rejected internal credentials ([authorization and rate limits](../security/authorization-and-rate-limits.md)). They read that network from `X-Real-IP`, or else from the first `X-Forwarded-For` entry, and trust whatever arrives. Vercel sets both headers itself. In front of this container or Node server, the proxy must set them; otherwise a client can name any address in them, and so start a fresh allowance with every request or spend another network's.
+
+So on every request, the proxy must replace both headers, so that nothing the client sent in them reaches the application: `X-Real-IP` becomes the address of the client connected to the proxy, and `X-Forwarded-For` that same address alone. Never append to the client's `X-Forwarded-For`.
+
+In nginx, `proxy_set_header` replaces the client's header of the same name. Put both lines in every block that holds a `proxy_pass`: a block with any `proxy_set_header` of its own inherits none from the blocks around it.
+
+```nginx
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+Do not use `$proxy_add_x_forwarded_for`: it appends to the client's value, and the application reads the first entry. Other proxies need the same effect: replace, never append. Caddy, for example, replaces `X-Forwarded-For` by default but passes the client's `X-Real-IP` through, so its `reverse_proxy` needs `header_up X-Real-IP {remote_host}`. If a CDN or load balancer sits in front of the proxy, the connected client is that hop: take the client address from the header it sets, and only on requests that come from its own addresses.
+
+**Check the proxy's configuration** whenever it changes, including each switch of its upstream. This check is the gate:
+
+- the effective configuration sets `X-Real-IP` and `X-Forwarded-For` to the connected client's address, replacing any client value, on **every** route that reaches the application;
+- when the proxy runs on another host, the application's port accepts connections only from it (see above);
+- every serving proxy instance has loaded that configuration. A configuration file that passes inspection proves nothing while an earlier one is still running.
+
+Read the effective configuration, not only the file you edited: `nginx -T` prints the merged configuration, so find each `proxy_pass` to the application and its two `proxy_set_header` lines. For Caddy, `caddy adapt` prints its `reverse_proxy` handlers with their `header_up`.
+
+Then confirm that it is the configuration in service. For nginx, reload after `nginx -t` passes (`nginx -s reload` or the service manager's reload). Check that the error log shows no failed reload after that moment, and that every worker process started after it (`ps -o lstart=,args= -C nginx`). Workers older than the reload still run the previous configuration. For Caddy, read the live configuration from its admin interface on the proxy host (by default `curl --silent http://localhost:2019/config/`) and find the same `header_up`. Where the admin interface is off, confirm that `caddy reload` of exactly the inspected file exited 0 and that nothing has changed the configuration since. Do the same on every proxy instance that serves the canonical name. If you cannot establish the configuration in service, do not promote. Record the result with the release.
+
+**A probe through the proxy** can support that reading, but it cannot prove it. A request alone cannot see which component answered, or whether the application counted it. Send eleven subscription requests through the proxy, each naming a different forged address, from a network that has not used the form in the last ten minutes, while the proxy sends to a single application process. The form allows ten requests per network in ten minutes and counts each request before it reads the body. It refuses the empty body below with `400`, so nothing is written and no email is sent. A counted-out network gets `429` with the body `{"error":"Too many requests. Wait a few minutes, then try again."}`. Set `site` to the canonical HTTPS origin, which is the application's `MAGAZINE_RUNTIME_SITE_URL`; the form refuses any other `Origin`. Each line prints the response body, then the status:
+
+```sh
+site='https://<canonical-host>'
+for n in 1 2 3 4 5 6 7 8 9 10 11; do
+  curl --silent --write-out ' %{http_code}\n' --request POST \
+    --header "Origin: $site" --header 'Content-Type: application/json' \
+    --header "X-Real-IP: 198.51.100.$n" --header "X-Forwarded-For: 198.51.100.$n" \
+    --data '{}' "$site/api/subscriptions"
+done
+```
+
+Read it as follows:
+
+- **Ten `400` lines, then a `429` line with the application's body above:** consistent with the configuration check. It is not proof that every route behaves the same.
+- **Eleven `400` lines, each with the application's body `{"error":"The subscription request is not valid."}`, all within ten minutes:** a definite failure. The application took each forged address for the client's, or it received no usable address and counted nothing. Correct the proxy and check again. Eleven `400`s with any other body are inconclusive.
+- **A `429` with any other body, or a `429` before the eleventh line:** inconclusive. Another component answered, or your network had already used the form. Rely on the configuration check, or wait ten minutes and probe again.
+- **`403`:** `site` is not the application's origin.
+- **`503`:** subscriptions have no database.
+
+A probe never overrides the configuration check. A configuration that does not replace both headers on every route fails, whatever the probe prints. A request from a second network cannot settle whether the proxy uses one bucket for everyone either: that bucket may already have expired (the `Retry-After` value is rounded up), and a route that drops the headers also answers `400`. Only the configuration settles it.
 
 ## Run the local portability smoke
 

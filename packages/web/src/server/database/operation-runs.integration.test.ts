@@ -343,4 +343,57 @@ describe('backup and restore-drill runs on PostgreSQL', () => {
       restoreDrill: { ageMs: 0, reason: 'last_run_failed', status: 'degraded' },
     })
   }, 60_000)
+
+  it('takes the run recorded last as the latest, so a future-dated success hides no later failure', async () => {
+    await applyContentMigrations(pool, await readContentMigrations())
+    const store = new PostgresOperationRunStore(pool)
+    const logger = createLogger({ correlationId: 'operation-runs-integration', sink: () => {} })
+    const checks = async () =>
+      (
+        await checkHealth(
+          healthProbesFor(
+            { pool, repository: new PostgresContentRepository(pool) },
+            { now: () => now },
+          ),
+          { elapsed: () => 0, logger },
+        )
+      ).checks
+
+    // While its clock read 2027-01-01, the backup host recorded a backup and a drill that worked.
+    const ahead = Date.parse('2027-01-01T00:00:00.000Z')
+    const dated = (milliseconds: number) => new Date(ahead + milliseconds).toISOString()
+    const futureBackup = run({ finishedAt: dated(hour), kind: 'backup', startedAt: dated(0) })
+    const futureDrill = run({ finishedAt: dated(hour), kind: 'restore-drill', startedAt: dated(0) })
+    await store.record(futureBackup)
+    await store.record(futureDrill)
+    expect(await store.latest()).toEqual({ backup: futureBackup, restoreDrill: futureDrill })
+    // Their age cannot be known: neither check is up, and neither reports an age.
+    const datedAhead = await checks()
+    expect(datedAhead).toMatchObject({
+      backup: { reason: 'clock_ahead', status: 'degraded' },
+      restoreDrill: { reason: 'clock_ahead', status: 'degraded' },
+    })
+    expect(datedAhead.backup).not.toHaveProperty('ageMs')
+    expect(datedAhead.restoreDrill).not.toHaveProperty('ageMs')
+
+    // After the clock is corrected, the backup and the drill fail. They finished long before the
+    // runs dated 2027, but were recorded after them, so they are the latest.
+    const failedBackup = run({
+      failureReason: 'checksum_mismatch',
+      kind: 'backup',
+      outcome: 'failed',
+    })
+    const failedDrill = run({
+      failureReason: 'export_invalid',
+      kind: 'restore-drill',
+      outcome: 'failed',
+    })
+    await store.record(failedBackup)
+    await store.record(failedDrill)
+    expect(await store.latest()).toEqual({ backup: failedBackup, restoreDrill: failedDrill })
+    expect(await checks()).toMatchObject({
+      backup: { ageMs: 2 * hour, reason: 'last_run_failed', status: 'degraded' },
+      restoreDrill: { ageMs: hour, reason: 'last_run_failed', status: 'degraded' },
+    })
+  }, 60_000)
 })

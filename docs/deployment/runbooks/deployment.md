@@ -2,7 +2,7 @@
 
 **Status:** Procedure; the managed host, DNS, proxy and scheduler are not provisioned yet
 
-**Updated:** 2026-12-01
+**Updated:** 2026-12-05
 
 This is for the maintainer who deploys a reviewed commit; the magazine owner runs none of these commands. It follows the [target platform's deployment sequence](../target-platform.md#deployment-sequence). Each step gives its commands and the result that lets you continue. Stop at the first failure.
 
@@ -233,7 +233,7 @@ curl --silent --output /dev/null --write-out '%{http_code}\n' --request POST \
 
 Promote only after steps 1 to 7 pass, apart from owner sign-in where step 7 deferred it.
 
-- **Container or Node:** switch the HTTPS proxy's upstream from the previous release's port to `127.0.0.1:$candidate_port`. How you switch depends on the proxy, which is not chosen yet.
+- **Container or Node:** switch the HTTPS proxy's upstream from the previous release's port to `127.0.0.1:$candidate_port`. How you switch depends on the proxy, which is not chosen yet. The proxy must also replace the client address headers that the rate limits read: see the [requirement and its check](../container.md#set-the-client-address-at-the-proxy), and run the check after the switch.
 - **Managed host:** promote the verified deployment to production with the provider's promote action (not provisioned).
 
 ```sh
