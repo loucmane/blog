@@ -102,3 +102,14 @@ The delta review of `0a269f9` (blog-7a6c) said HOLD on two P2s. A probe made onl
   - the second-network step is replaced by a note on why it cannot settle a shared bucket.
 
 **Tests:** the docs tests passed 29, and the shell block parses.
+
+## 2026-12-05 — review round 3 fix (coordinator; last review by operator decision)
+
+The delta review of `5936e6c` (blog-9hpj) said HOLD: `nginx -T` and `caddy adapt` read the files on disk, not the configuration the serving proxy loaded. After a failed reload, old workers could still pass forged headers. The operator chose "small fix, last review"; if it holds again, it ships as is with a follow-up.
+
+- **The change:** the gate has a third item, every serving proxy instance has loaded that configuration.
+  - For nginx: `nginx -t`, then a reload; the error log shows no failed reload after it, and every worker started after it (`ps -o lstart=,args= -C nginx`).
+  - For Caddy: the live configuration from the admin interface, or `caddy reload` of exactly the inspected file with no change since.
+  - The same on every instance serving the canonical name. If the configuration in service cannot be established, do not promote.
+- **Probe follow-up applied:** eleven `400`s count as a definite failure only with the application's own `400` body, all within ten minutes. Any other body is inconclusive.
+- **Tests:** the docs tests passed 29.
