@@ -227,7 +227,7 @@ describe('PostgreSQL content transactions with limits', () => {
     expect(sessions[0]?.release).toHaveBeenCalledExactlyOnceWith(true)
   })
 
-  it('hands back unused a connection that comes only after its signal aborted, and asks for none once it has', async () => {
+  it('stops waiting for its connection as soon as its signal aborts, hands back unused the one that comes later, and asks for none once it has', async () => {
     const { connect, repository, sessions } = sessionPool()
     const opening = connect.getMockImplementation()!
     let open = () => {}
@@ -245,15 +245,118 @@ describe('PostgreSQL content transactions with limits', () => {
 
     const reading = limited.transaction((transaction) => transaction.listArticles())
     stop.abort()
-    open()
 
+    // The pool has granted nothing, and the transaction does not wait for it.
     await expect(reading).rejects.toBe(stop.signal.reason)
+    expect(connect).toHaveBeenCalledOnce()
+    expect(sessions).toEqual([])
+    open()
+    // The connection the pool grants later goes back to it without a statement.
+    await vi.waitFor(() => expect(sessions[0]?.release).toHaveBeenCalledExactlyOnceWith())
     expect(sessions).toEqual([expect.objectContaining({ statements: [] })])
-    expect(sessions[0]?.release).toHaveBeenCalledExactlyOnceWith()
     await expect(limited.transaction((transaction) => transaction.listArticles())).rejects.toBe(
       stop.signal.reason,
     )
     expect(connect).toHaveBeenCalledOnce()
+  })
+
+  it('leaves one connection request on a pool that has none to hand out, however many limited transactions give up', async () => {
+    const { connect, repository, sessions } = sessionPool()
+    const opening = connect.getMockImplementation()!
+    const grants: (() => void)[] = []
+    // The pool hands out a connection only when the test grants a request.
+    connect.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          grants.push(() => resolve(opening()))
+        }),
+    )
+    // Each health check reads through a limited copy of its own, on the one pool.
+    const read = (signal: AbortSignal) =>
+      repository
+        .withTransactionLimits({ signal, statementTimeoutMs: 1_500 })
+        .transaction((transaction) => transaction.listArticles())
+
+    for (let check = 0; check < 5; check += 1) {
+      const stop = new AbortController()
+      const reading = read(stop.signal)
+      stop.abort(new DOMException('The check stopped waiting.', 'TimeoutError'))
+      await expect(reading).rejects.toBe(stop.signal.reason)
+    }
+    // pg-pool cannot withdraw the request it queued; the transactions that gave up added no other.
+    expect(grants).toHaveLength(1)
+
+    // A transaction still waiting when the pool frees takes the connection that request brings.
+    const waiting = read(new AbortController().signal)
+    expect(grants).toHaveLength(1)
+    grants[0]!()
+    await expect(waiting).resolves.toEqual([])
+    expect(sessions.map(({ statements }) => statements)).toEqual([
+      ['BEGIN', limit, 'SET CONSTRAINTS ALL DEFERRED', listArticles, 'COMMIT'],
+    ])
+    expect(sessions[0]?.release).toHaveBeenCalledExactlyOnceWith()
+  })
+
+  it('asks a free pool for one connection at a time, and fails each limited transaction waiting on a request that fails', async () => {
+    const { connect, repository, sessions } = sessionPool()
+    const opening = connect.getMockImplementation()!
+    let asking = 0
+    const atOnce: number[] = []
+    connect.mockImplementation(async () => {
+      atOnce.push((asking += 1))
+      await Promise.resolve()
+      asking -= 1
+      return opening()
+    })
+    const limited = repository.withTransactionLimits({
+      signal: new AbortController().signal,
+      statementTimeoutMs: 1_500,
+    })
+    const read = () => limited.transaction((transaction) => transaction.listArticles())
+
+    await expect(Promise.all([read(), read(), read()])).resolves.toEqual([[], [], []])
+    expect(atOnce).toEqual([1, 1, 1])
+    for (const { release } of sessions) expect(release).toHaveBeenCalledExactlyOnceWith()
+
+    const refused = Object.assign(new Error('sorry, too many clients already'), { code: '53300' })
+    connect.mockRejectedValueOnce(refused)
+    await expect(Promise.allSettled([read(), read()])).resolves.toEqual([
+      { reason: refused, status: 'rejected' },
+      { reason: refused, status: 'rejected' },
+    ])
+    expect(connect).toHaveBeenCalledTimes(4)
+    // The next transaction asks again.
+    await expect(read()).resolves.toEqual([])
+    expect(connect).toHaveBeenCalledTimes(5)
+  })
+
+  it('hands back unused, without a statement, a connection that comes just as its transaction gives up', async () => {
+    const { connect, repository, sessions } = sessionPool()
+    const opening = connect.getMockImplementation()!
+    const caller = new AbortController()
+    connect
+      .mockImplementationOnce(opening)
+      // Asked for at once for the next waiting transaction, after the first got its connection and
+      // before it could use it: the first one's caller gives up meanwhile.
+      .mockImplementationOnce(async () => {
+        caller.abort(new Error('the check gave up'))
+        return opening()
+      })
+    const limited = (signal: AbortSignal) =>
+      repository.withTransactionLimits({ signal, statementTimeoutMs: 1_500 })
+
+    const first = limited(caller.signal).transaction((transaction) => transaction.listArticles())
+    const second = limited(new AbortController().signal).transaction((transaction) =>
+      transaction.listArticles(),
+    )
+
+    await expect(first).rejects.toThrow('the check gave up')
+    await expect(second).resolves.toEqual([])
+    expect(sessions.map(({ statements }) => statements)).toEqual([
+      [],
+      ['BEGIN', limit, 'SET CONSTRAINTS ALL DEFERRED', listArticles, 'COMMIT'],
+    ])
+    for (const { release } of sessions) expect(release).toHaveBeenCalledExactlyOnceWith()
   })
 
   it('closes the connection of a limited transaction that fails, with its error, where the repository’s own rolls back', async () => {

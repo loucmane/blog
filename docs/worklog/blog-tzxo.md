@@ -232,3 +232,158 @@ Every mutation was reverted, and the final run is the 72 above. No full suite wa
   The case passed.
 - **Host gates, Node 24.18.0:** static passed (typecheck, lint, format:check); contract passed 29; unit with coverage passed 3,161; `pnpm test:content:integration` passed 135/135.
 - **Container smoke:** every step passed.
+
+## 2026-12-05 — Fix round 1
+
+- **First check.** It passed: `pwd` is this worktree, and `git log -1 --format=%h` is `86a66bc`.
+- **The review.** Review blog-2y3t (`/home/loucmane/scratch/blog-tzxo/review-r1.md`) said HOLD, with two findings. This round fixes both.
+- **Write set.**
+  - Changed: `postgres-content-repository.ts` and its test, `runtime.ts` and its test, `jobs.ts` (its doc comment only), and this worklog.
+  - Unchanged: `health.ts`, `postgres-operation-runs.ts` and `jobs.test.ts`.
+  - The untracked sandbox entries noted under Scope are still there, and were left alone. No commit, push or PR was made.
+
+### P1. A failed read left the other read holding its connection
+
+- **Cause.**
+  - The job-queue read runs its two transactions, the content and the dead letters, with `Promise.all` (`jobs.ts:146` at `86a66bc`, now `:148`). Both get the health check's signal.
+  - When one rejects first, `health.ts:177-187` clears its only timer and never aborts that signal.
+  - So the other transaction kept its connection: one stuck in `BEGIN` before `SET LOCAL`, which PostgreSQL never ends, or one on a stalled connection.
+- **Fix** (`runtime.ts:171-207`, `jobQueueRecords`).
+  - The probe makes its own `AbortController`, `ended`.
+  - The limited repository gets `AbortSignal.any([signal, ended.signal])`, so the health check's abort still reaches every read, with its own reason.
+  - `ended` is aborted in a `finally`. That covers every exit: success, the first failure, and the health check's abort.
+  - **Timing.** The abort runs before the probe settles:
+    - a read still waiting for its connection leaves the queue at once;
+    - a read still running rejects at once and closes its connection (`release(true)`) one microtask later, before anything awaiting the probe resumes.
+  - **The abort reason** is an `AbortError`, `jobQueueProbeEnded()` (`runtime.ts:171-174`). Nothing reports it: `Promise.all` has already rejected with the first failure.
+- **The verdict is unchanged.** The probe still rejects with the first failure, a `TimeoutError` (`timeout`) or the error itself (`unavailable`).
+  - `health.ts` is unchanged.
+  - The in-memory runtime reads as before.
+- **`jobs.ts:133-141`** (doc only). The two reads run at once, and the first to fail rejects the read without waiting for the other. The probe gives up the other one. A read added there is limited, and given up with the others, only if it goes through the repository or the outbox store.
+
+### P2. An abort during checkout left the transaction pending
+
+- **Cause.**
+  - `limitedTransaction` awaited `pool.connect()` before it raced the signal.
+  - The application's pool sets no `connectionTimeoutMillis` (`owner/runtime.ts:82`), so an abort could not end the wait.
+  - Each timed-out probe could also leave two queued requests.
+- **Fix** (`postgres-content-repository.ts:1024-1099`). `pooledConnection` and `requestConnection` follow the runs store (`postgres-operation-runs.ts:79-150`):
+  - **Already aborted.** The signal has already aborted: it rejects at once and asks the pool for nothing.
+  - **One request per pool.** Every limited repository on a pool shares one request (a `WeakMap` keyed by the pool). A transaction that finds a request waits for it and adds none.
+  - **Abort while waiting.** The transaction leaves the queue and rejects at once with the abort reason, before the pool grants anything.
+  - **A granted connection** goes to the oldest transaction still waiting; if none waits, it goes back to the pool unused, with no statement. If more still wait, the next request is made.
+  - **A failed request** fails every transaction waiting on it, with its error. The next transaction asks again.
+- **`limitedTransaction`** (`:1213-1234`) takes its connection through `pooledConnection`. A connection handed over just as its transaction gave up still goes back unused (`:1219-1223`, kept).
+- **Docs.** `withTransactionLimits` (`:1110-1124`) and `TransactionLimits.signal` (`:989-993`) say so.
+- **The default path is unchanged.** `transaction` and `transactionOnConnection` without limits still `await this.pool.connect()`, so `/owner/jobs` reads as it did.
+- **What it costs.** The probe's two reads now get their connections one after the other; only the checkout is in turn, and the reads still run at once.
+  - On a pool with idle connections, the second waits about a tick.
+  - When the pool must open a connection for each, the second asks only once the first's is open: a few milliseconds locally.
+  - The slow mark is 1 s.
+
+### Tests
+
+**`runtime.test.ts`**
+
+- **Helpers.**
+  - `InstantClient` (`:192-216`) is a client for a real pg `Pool`: it connects at once and answers every statement with no rows.
+  - `jobQueueAlone` (`:218-228`) runs the job-queue probe with every other probe set to null, so every connection a test sees is one of its reads.
+  - `deadLetterRead` (`:233-234`) picks out the dead-letter statement.
+- **`:739`, updated** (it was "gives back unused the connections that come only after the job-queue check stopped waiting").
+  - The probe rejects with the check's reason before the pool grants anything.
+  - Its two reads waited on one request.
+  - The one connection that request brings goes back unused, with no statement.
+- **`:767`, new (P1, stuck in `BEGIN`).**
+  - The content read sends only `BEGIN`, which never answers, so it never sets its limit. The dead-letter read is refused (42501).
+  - With no time passing, the check is `down` with `unavailable` and a `durationMs` of 0.
+  - By then, both connections are closed.
+  - In the next 60 s nothing more is released: each connection went back exactly once.
+- **`:805`, new (P1, the review's case).**
+  - Another session holds `articles`. The dead letters' connection stalls.
+  - At 1,499 ms nothing has been released.
+  - At 1,500 ms PostgreSQL cancels the content read (57014). The check is `down` with `timeout` and a `durationMs` of 1,500, and both connections are closed. Before this round, the dead letters' connection stayed checked out.
+  - Nothing more is released afterwards.
+- **`:846`, new (P2, repeated timed-out probes).**
+  - Setup: a real pg `Pool` with `max: 1`, its one client held, and no connection timeout, as in the application.
+  - Five job-queue checks are each `down` with `timeout` at 2,000 ms, and `pool.waitingCount` stays 1 after each. Before this round it grew by two per check.
+  - Once the client is released, the queued request's connection goes back unused: 0 waiting, 1 idle.
+  - The next check is `up`, and the pool ends with 0 waiting, 1 idle and 1 in total.
+
+**`postgres-content-repository.test.ts`**
+
+- **`:230`, updated** (it was "hands back unused a connection that comes only after its signal aborted, and asks for none once it has").
+  - When the signal aborts before the pool grants anything, the transaction rejects at once with the reason. `connect` was called once, and no session exists yet.
+  - The session granted later goes back unused, with no statement.
+  - Once the signal has aborted, a new transaction asks for nothing.
+- **`:263`, new.**
+  - Five limited copies, standing in for five checks, give up while the pool has nothing to hand out. Only one request is queued.
+  - A transaction still waiting when the pool frees takes the connection that request brings, commits and gives it back.
+- **`:300`, new.**
+  - Three transactions at once on a free pool: never more than one request at a time, and every connection goes back.
+  - A request that fails (53300) fails both waiting transactions with its error. The next transaction asks again.
+- **`:333`, new.**
+  - A connection that comes just as its transaction gives up goes back unused, with no statement.
+  - The next waiting transaction gets its own connection and commits.
+
+### Mutations
+
+Each one was applied alone, then reverted. Afterwards both sources were compared with `cmp` against the fixed copies, and matched.
+
+| Mutation | Result |
+| --- | --- |
+| M1: the probe does not abort its other read when it ends (P1) | 2 failed: runtime `:767` and `:805`. |
+| M2: `await pool.connect()` before racing the signal (P2) | 5 failed: repository `:230`, `:263` and `:300`; runtime `:739` and `:846`. |
+| M3: no abort check when the connection comes | 1 failed: repository `:333`. |
+| M4: a connection no transaction waits for is not given back | 3 failed: repository `:230`; runtime `:739` and `:846`. |
+| M5: a failed request does not fail its waiters | 1 failed: repository `:300`. |
+| M6: a transaction that gives up stays in the queue | 4 failed: repository `:230` and `:263`; runtime `:739` and `:846`. |
+| M7: no new request for the transactions still waiting | 15 failed. |
+
+### Check results (worker, Node 24.18.0 by absolute path, two workers)
+
+| Check | Result |
+| --- | --- |
+| Baseline at `86a66bc`: Vitest on `runtime.test.ts`, `jobs.test.ts` and `postgres-content-repository.test.ts` | 3 files, 51 tests passed. |
+| After the fix: those three, plus `health.test.ts` and the health `route.test.ts` | 5 files, 78 passed: 72 as before, and 6 new (3 in each changed test file). None failed or skipped. |
+| The two changed test files, run again | 38 passed. |
+| `tsc --noEmit` on `packages/web/tsconfig.json` and on `tsconfig.test.json` | Passed. |
+| ESLint, `--max-warnings 0`, on the five touched code files | Passed. |
+| `prettier --check` on the five touched code files | Passed. |
+| `git diff --check` | Passed. |
+
+No full suite was run, as the brief asks.
+
+### Integration cases for the coordinator to run by hand
+
+These add to the earlier case. Use the same setup: a schema per test, the `admin` pool, and an app pool with its own `application_name`.
+
+1. **P1 on PostgreSQL: one read fails while the other waits for a lock.**
+   - Before the lock, run `ALTER TABLE "<schema>".outbox_events RENAME COLUMN dead_lettered_at TO dead_lettered_at_moved`. The dead-letter read, which names that column, then fails at once (42703). The content read does not name it.
+   - A `holder` session runs `BEGIN` and `LOCK TABLE "<schema>".articles IN ACCESS EXCLUSIVE MODE`.
+   - Run the job-queue probe alone. Expect `down` with `unavailable` well under 1.5 s.
+   - Right after, while the lock is still held, check:
+     - `pool.totalCount === pool.idleCount`: no client is checked out;
+     - with `vi.waitFor`, no ungranted lock on `<schema>.articles` remains in `pg_locks`: the content read's session ended with its connection.
+   - `ROLLBACK` the holder.
+2. **P2 on PostgreSQL: repeated timed-out probes.**
+   - On an app pool with `max: 1`, take its one client and hold it.
+   - Run the job-queue probe five times. Each is `down` with `timeout` at about 2 s, and `pool.waitingCount` is 1 after each.
+   - Release the held client. Soon after, the pool has 0 waiting and 1 idle, and the next probe is `up`.
+
+### Follow-ups, updated
+
+1. **Pending connection requests.**
+   - The job queue's are bounded by this round.
+   - The database probe still asks the pool directly (`readAsReaderPages`, `runtime.ts:142`). While the pool has nothing to hand out, each check that times out leaves one queued request. That is blog-dudc's code, and the review did not raise it.
+   - One checkout shared by the database probe, the job queue and the runs store needs a shared module. That would be a new file outside this write set, for example `server/database/pooled-connection.ts`, and it would also remove the copy this round adds.
+2. **Copies.** `pooledConnection` and `requestConnection` now live in `postgres-operation-runs.ts` and `postgres-content-repository.ts`; `unlessAborted` lives in three files. The shared module above would hold them.
+3. **The cost of the read.** Unchanged, as above.
+
+## 2026-12-05 — coordinator host verification of fix round 1
+
+- **Manual PostgreSQL 18 cases** (a temporary `zz-coordinator-health-probe.integration.test.ts`, run once, then deleted; 3/3 passed):
+  - **the earlier case:** with `articles` locked, the database and job-queue probes are both `down` within the limit, three rounds in a row. The pool is clean and nothing waits; both are `up` after release;
+  - **P1:** with the dead-letter column renamed, so that read fails at once (42703), and `articles` locked, the job-queue probe is `down`/`unavailable` in under 1.5 s. No client is checked out, and no ungranted lock on `articles` remains: the stalled content read was ended too;
+  - **P2:** on a pool of one connection, held by the test, five probes in a row are `down`/`timeout` with at most one pending request. After release, the pool returns to 0 waiting and 1 idle, and the probe is `up`.
+- **Host gates, Node 24.18.0:** static passed (typecheck, lint, format:check); contract passed 29; unit with coverage passed 3,167; `pnpm test:content:integration` passed 135/135.
+- **Container smoke:** every step passed.

@@ -1,4 +1,4 @@
-import type { Client, ClientConfig, Pool, QueryResultRow } from 'pg'
+import type { Client, ClientConfig, Pool, PoolClient, QueryResultRow } from 'pg'
 
 import type {
   Article,
@@ -986,7 +986,10 @@ const missingPublicationVersion =
  * must not hold a pooled connection past a deadline of its own, such as a health probe.
  */
 export interface TransactionLimits {
-  /** When it aborts, a transaction still running rejects at once with its reason. */
+  /**
+   * When it aborts, a transaction still waiting for its connection or still running rejects at
+   * once with its reason.
+   */
   readonly signal: AbortSignal
   /**
    * How long PostgreSQL lets each statement of a transaction run, waiting for a lock included,
@@ -1018,6 +1021,83 @@ function unlessAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
   })
 }
 
+/** A limited transaction waiting for its pool's one connection request. */
+interface Waiter {
+  readonly accept: (connection: PoolClient) => void
+  readonly refuse: (error: unknown) => void
+}
+
+/**
+ * Per pool: the limited transactions that wait for a connection, oldest first, and whether one is
+ * requested.
+ */
+interface Checkout {
+  requested: boolean
+  readonly waiters: Waiter[]
+}
+
+const checkouts = new WeakMap<Pool, Checkout>()
+
+/**
+ * Asks `pool` for one connection, for the oldest limited transaction still waiting, and then for
+ * another while some still wait. A connection that no transaction waits for any more goes back to
+ * the pool unused. A failed request fails every transaction that waited for it; the next one asks
+ * again.
+ */
+function requestConnection(pool: Pool, checkout: Checkout): void {
+  checkout.requested = true
+  new Promise<PoolClient>((resolve) => resolve(pool.connect())).then(
+    (connection) => {
+      checkout.requested = false
+      const waiter = checkout.waiters.shift()
+      if (waiter === undefined) connection.release()
+      else waiter.accept(connection)
+      if (checkout.waiters.length > 0) requestConnection(pool, checkout)
+    },
+    (error: unknown) => {
+      checkout.requested = false
+      for (const waiter of checkout.waiters.splice(0)) waiter.refuse(error)
+    },
+  )
+}
+
+/**
+ * A pooled connection for one limited transaction, unless `signal` aborts first: it then rejects
+ * with the abort reason at once, whether or not the pool has granted anything. pg-pool cannot
+ * withdraw a connection request it has queued, and the application's pool sets no time limit on
+ * one, so limited transactions keep at most one request per pool, shared by every limited
+ * repository on that pool, as the operation runs store does for its reads
+ * (`postgres-operation-runs.ts`). A transaction that finds a request waits for it and never adds
+ * another, so however many give up on a pool that has nothing to hand out, that pool holds one
+ * waiting request for them. When the pool frees, the connection goes to the oldest transaction
+ * still waiting, or back to the pool unused.
+ */
+function pooledConnection(pool: Pool, signal: AbortSignal): Promise<PoolClient> {
+  if (signal.aborted) return Promise.reject(signal.reason)
+  const checkout = checkouts.get(pool) ?? { requested: false, waiters: [] }
+  checkouts.set(pool, checkout)
+  return new Promise((resolve, reject) => {
+    const waiter: Waiter = {
+      accept: (connection) => {
+        signal.removeEventListener('abort', leave)
+        resolve(connection)
+      },
+      refuse: (error) => {
+        signal.removeEventListener('abort', leave)
+        reject(error)
+      },
+    }
+    function leave() {
+      const index = checkout.waiters.indexOf(waiter)
+      if (index !== -1) checkout.waiters.splice(index, 1)
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', leave, { once: true })
+    checkout.waiters.push(waiter)
+    if (!checkout.requested) requestConnection(pool, checkout)
+  })
+}
+
 export class PostgresContentRepository implements ContentRepository {
   private lockedClient: ExclusivePostgresSession | undefined
   private limits: TransactionLimits | undefined
@@ -1033,11 +1113,14 @@ export class PostgresContentRepository implements ContentRepository {
    * on a pooled connection of its own, and first sets its own `statement_timeout` with SET LOCAL,
    * which ends with the transaction, so the connection keeps its own setting. PostgreSQL cancels a
    * statement that runs longer, one waiting for a lock included, and the transaction then rejects
-   * with a `TimeoutError`. When `limits.signal` aborts, a transaction still running rejects at once
-   * with the abort reason, and a connection that comes only after that goes back to the pool
-   * unused. A transaction that fails or is given up closes its connection rather than handing it
-   * back, since a statement may still be running on it, and PostgreSQL rolls the transaction back.
-   * Only transactions are limited: `readPublicationVersion` reads as this repository's does.
+   * with a `TimeoutError`. Its connection comes through the pool's one request for limited
+   * transactions (`pooledConnection`), so transactions that give up while the pool has nothing to
+   * hand out leave one request waiting between them, not one each. When `limits.signal` aborts, a
+   * transaction still waiting for its connection or still running rejects at once with the abort
+   * reason, and a connection that comes only after that goes back to the pool unused. A
+   * transaction that fails or is given up closes its connection rather than handing it back, since
+   * a statement may still be running on it, and PostgreSQL rolls the transaction back. Only
+   * transactions are limited: `readPublicationVersion` reads as this repository's does.
    */
   withTransactionLimits(limits: TransactionLimits): PostgresContentRepository {
     // Work under an exclusive lock runs on the lock's own session, with limits of its own.
@@ -1132,10 +1215,9 @@ export class PostgresContentRepository implements ContentRepository {
     { signal, statementTimeoutMs }: TransactionLimits,
     work: (transaction: ContentTransaction, connection: PostgresQueries) => Promise<T>,
   ): Promise<T> {
-    signal.throwIfAborted()
-    const connection = await this.pool.connect()
+    const connection = await pooledConnection(this.pool, signal)
     if (signal.aborted) {
-      // Given up while it waited for its connection: hand it back without a statement.
+      // Given up just as its connection came: hand it back without a statement.
       connection.release()
       signal.throwIfAborted()
     }

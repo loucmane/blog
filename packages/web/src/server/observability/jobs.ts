@@ -133,9 +133,11 @@ export interface JobViewOptions {
 /**
  * Reads what the job view needs: articles, outbox events and scheduled publications in one
  * content transaction, and dead letters through the outbox store, which keeps when each was set
- * aside. It sets no time limit of its own. The job-queue health probe reads through it too, over a
- * repository whose transactions PostgreSQL limits and an outbox store on that repository
- * (`healthProbesFor`), so a read added here stays limited only if it goes through one of them.
+ * aside. The two run at once, and the first to fail rejects the read without waiting for the
+ * other. It sets no time limit of its own. The job-queue health probe reads through it too, over a
+ * repository whose transactions PostgreSQL limits and an outbox store on that repository, and gives
+ * up the other read once its read ends (`jobQueueRecords` in `runtime.ts`). So a read added here
+ * stays limited, and is given up with the probe, only if it goes through one of them.
  */
 export function jobRecordSource(
   repository: ContentRepository,

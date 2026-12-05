@@ -168,25 +168,42 @@ export function jobRecordsFor(runtime: Pick<OwnerRuntime, 'repository'>): JobRec
   return jobRecordSource(runtime.repository, outboxStoreFor(runtime.repository))
 }
 
+/** Why the job-queue probe gave up a read of its own: the probe ended before that read did. */
+function jobQueueProbeEnded(): DOMException {
+  return new DOMException('The job-queue probe ended before this read did.', 'AbortError')
+}
+
 /**
  * The job-queue probe's records, read as the owner job view reads them (`jobRecordsFor`): the
  * same tables, by the same code, so the check and the view never disagree. On PostgreSQL each
  * transaction of the read is limited (`withTransactionLimits`). PostgreSQL cancels a statement
  * that runs past `jobQueueProbeStatementTimeoutMs`, one stalled behind a lock on `articles`
  * included, and the read then rejects with a `TimeoutError`. When `signal` aborts first, the read
- * rejects at once. A transaction that fails or is given up closes its connection, and a connection
- * that comes only after the abort goes back to the pool unused. The owner job view reads with no
- * such limit.
+ * rejects at once. Its two transactions, the content and the dead letters, run at once, and the
+ * read rejects with the first that fails. However the read ends, the probe then gives up the
+ * transaction still waiting for a connection or still running, so none is left holding one after
+ * the probe settles. A transaction that fails or is given up closes its connection, and a
+ * connection that comes only after that goes back to the pool unused. The owner job view reads
+ * with no such limit.
  */
-function jobQueueRecords(repository: ContentRepository, signal: AbortSignal): Promise<JobRecords> {
-  const limited =
-    repository instanceof PostgresContentRepository
-      ? repository.withTransactionLimits({
-          signal,
-          statementTimeoutMs: jobQueueProbeStatementTimeoutMs,
-        })
-      : repository
-  return jobRecordsFor({ repository: limited }).read()
+async function jobQueueRecords(
+  repository: ContentRepository,
+  signal: AbortSignal,
+): Promise<JobRecords> {
+  if (!(repository instanceof PostgresContentRepository)) {
+    return jobRecordsFor({ repository }).read()
+  }
+  // The health check aborts `signal` only when it stops waiting, not when the probe fails first.
+  const ended = new AbortController()
+  const limited = repository.withTransactionLimits({
+    signal: AbortSignal.any([signal, ended.signal]),
+    statementTimeoutMs: jobQueueProbeStatementTimeoutMs,
+  })
+  try {
+    return await jobRecordsFor({ repository: limited }).read()
+  } finally {
+    ended.abort(jobQueueProbeEnded())
+  }
 }
 
 /**
