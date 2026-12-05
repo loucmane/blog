@@ -387,3 +387,76 @@ These add to the earlier case. Use the same setup: a schema per test, the `admin
   - **P2:** on a pool of one connection, held by the test, five probes in a row are `down`/`timeout` with at most one pending request. After release, the pool returns to 0 waiting and 1 idle, and the probe is `up`.
 - **Host gates, Node 24.18.0:** static passed (typecheck, lint, format:check); contract passed 29; unit with coverage passed 3,167; `pnpm test:content:integration` passed 135/135.
 - **Container smoke:** every step passed.
+
+## 2026-12-05 — Fix round 2
+
+- **First check.** It passed: `pwd` is this worktree, and `git log -1 --format=%h` is `81fac53`.
+- **The review.** Review blog-c1mu (`/home/loucmane/scratch/blog-tzxo/review-r2.md`) said HOLD on one P2. This round fixes it.
+- **Write set.**
+  - Changed: `postgres-content-repository.ts` (one condition and its comment), its test, and this worklog.
+  - Unchanged: `runtime.ts`, `jobs.ts` and their tests.
+  - The untracked sandbox entries noted under Scope are still there, and were left alone. No commit, push or PR was made.
+
+### P2. Code run inside `release()` could add a second connection request
+
+- **Cause.**
+  - When a request brings a connection, `requestConnection` (`postgres-content-repository.ts:1047-1064`) clears `checkout.requested` (`:1051`). Only then does it give the connection back unused (`:1053`) or to the oldest waiting transaction (`:1054`). Afterwards it asked again whenever transactions still waited.
+  - In pg-pool 3.14.0 (pg 8.22.0), `release()` emits `release` (`index.js:389`). It may then hand the connection to a queued request (`:428`): it emits `acquire` (`:340`) and, if that request's `connect` was given a callback, calls it (`:357`). All of this runs before `release()` returns.
+  - A limited transaction started there found the flag clear and asked for its own connection. The branch then asked again: two requests on one pool. The reviewer reproduced this with pg 8.22.0.
+  - The app registers no `release` listener today. The invariant, at most one pending request per pool, must not depend on that.
+- **Fix** (`:1055-1057`). After the connection goes back or is handed over, the branch asks again only if transactions still wait and no request is pending (`!checkout.requested`). A transaction started inside `release()` keeps the request it made.
+- **Handing over** (`waiter.accept`, `:1083-1086`) only removes an abort listener and resolves a promise, so no caller code runs there. The guard covers it anyway.
+- **The failure branch** (`:1059-1062`) was checked and left unchanged.
+  - It clears the flag and empties the queue (`splice(0)`) before it refuses anyone, and it never asks for a connection itself.
+  - `waiter.refuse` (`:1087-1090`) only removes an abort listener and rejects a promise. So a transaction started from a refusal runs only after the branch returns; it finds no request and asks once.
+  - Even a transaction started synchronously in that window would ask only once, since the branch asks for nothing after it. It is not in the spliced copy, so it is not refused with the old error.
+
+### Test
+
+**`postgres-content-repository.test.ts`**
+
+- **`sessionPool`, updated** (`:37-96`).
+  - The pool is now an `EventEmitter`.
+  - Each connection's `release` first emits `release` on the pool (`:82`), so the pool's listeners run before `release()` returns, as pg-pool's do.
+  - No other test listens, so the others run as before.
+- **`:303`, new.**
+  - The pool hands out a connection only when the test grants a request. On each request, it records how many are ungranted.
+  - A check gives up while its request is queued, and rejects with its reason.
+  - A `release` listener is registered, and the test grants the queued request. That connection goes back unused, with no statement. Inside that `release()`, the listener starts another limited transaction, which asks for its own connection.
+  - Never more than one request is ungranted: `[1, 1]` (`:341`).
+  - The test grants the second request. The listener's transaction commits on that connection and gives it back. `connect` was called twice, and no request is left ungranted.
+  - Every transaction got a connection or its abort reason.
+
+### Mutation
+
+- With the guard removed (`:1057` back to `if (checkout.waiters.length > 0)`), the new test fails at `:341`: `expected [ 1, 1, 2 ] to deeply equal [ 1, 1 ]`. The other 11 pass.
+- The source was then restored, and `cmp` against the fixed copy matched.
+
+### Check results (worker, Node 24.18.0 by absolute path, two workers)
+
+| Check | Result |
+| --- | --- |
+| Vitest on `postgres-content-repository.test.ts` | 12 passed: 11 as before, and 1 new. |
+| The same, with the guard removed | 1 failed (the new test), 11 passed. |
+| Vitest on the five related files: that one, `runtime.test.ts`, `jobs.test.ts`, `health.test.ts` and the health `route.test.ts` | 5 files, 79 passed: 78 as before, and 1 new. |
+| `tsc --noEmit` on `packages/web/tsconfig.json` and on `tsconfig.test.json` | Passed. |
+| ESLint, `--max-warnings 0`, on the two changed code files | Passed. |
+| `prettier --check` on the two changed code files | Passed. |
+| `git diff --check` | Passed. |
+
+No full suite was run, as the brief asks. This worklog is outside `format:check`, which covers `packages/**`. Like the earlier sections, this one keeps compact tables, so a direct `prettier --check` flags the file, as it did before this round.
+
+### Follow-ups, updated
+
+1. **The runs store has the same window.**
+   - `postgres-operation-runs.ts:98-113` clears its flag (`:102`) before `release()` (`:104`), and asks again without the guard (`:106`).
+   - That file is outside this write set, and was left unchanged.
+   - The same condition, with a test like `:303`, would close it. The shared module proposed in fix round 1's follow-ups would cover both.
+2. **The review's playbook proposal** for `content-platform-backend`: keep the pending-request guard across `release()`, or recheck it before asking. The reviewer could not write it, and it is outside this round's write set too.
+3. The other follow-ups stand.
+
+## 2026-12-05 — coordinator host verification of fix round 2
+
+- **Diff:** one guard in `requestConnection`, which re-requests only while no request is pending, and one regression test. The failure branch never re-requests, so it needs no guard.
+- **Host gates, Node 24.18.0:** static passed; contract passed 29; unit with coverage passed 3,168; `pnpm test:content:integration` passed 135/135.
+- The container smoke and the manual PostgreSQL cases were not rerun: the change touches only the in-process request bookkeeping, which the regression test covers.

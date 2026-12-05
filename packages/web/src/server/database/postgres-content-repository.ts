@@ -1052,7 +1052,9 @@ function requestConnection(pool: Pool, checkout: Checkout): void {
       const waiter = checkout.waiters.shift()
       if (waiter === undefined) connection.release()
       else waiter.accept(connection)
-      if (checkout.waiters.length > 0) requestConnection(pool, checkout)
+      // Code that runs before `release()` returns, such as a pg-pool `release` listener, may start
+      // a limited transaction: it finds no request and asks for its own, so ask for no other.
+      if (checkout.waiters.length > 0 && !checkout.requested) requestConnection(pool, checkout)
     },
     (error: unknown) => {
       checkout.requested = false

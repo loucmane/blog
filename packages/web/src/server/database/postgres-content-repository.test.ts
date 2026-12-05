@@ -41,12 +41,14 @@ function permissionDenied() {
  * transaction set allows; without one it waits for good. `refuse` gives the error a statement fails
  * with, if any; every other statement answers at once with no rows. Each connection records its
  * statements and how it went back: `release()` returns it to the pool, and `release(true)` closes
- * it, failing a statement still running on it, as pg does.
+ * it, failing a statement still running on it, as pg does. Either way the pool first emits
+ * `release`, whose listeners run before `release()` returns, as pg-pool's do.
  */
 function sessionPool(
   lock: { readonly heldMs: number } = { heldMs: 0 },
   refuse: (text: string) => Error | null = () => null,
 ) {
+  const events = new EventEmitter()
   function openSession() {
     const statements: string[] = []
     // The statement timeout of the open transaction, which SET LOCAL sets until its end.
@@ -77,6 +79,7 @@ function sessionPool(
         return Promise.race([answered, closed])
       },
       release: vi.fn((...destroy: [destroy?: boolean]) => {
+        events.emit('release')
         if (destroy[0]) close(new Error('Connection terminated'))
       }),
       statements,
@@ -88,7 +91,7 @@ function sessionPool(
     sessions.push(session)
     return session
   })
-  const pool = { connect, options: {} } as unknown as Pool
+  const pool = Object.assign(events, { connect, options: {} }) as unknown as Pool
   return { connect, pool, repository: new PostgresContentRepository(pool), sessions }
 }
 
@@ -295,6 +298,56 @@ describe('PostgreSQL content transactions with limits', () => {
       ['BEGIN', limit, 'SET CONSTRAINTS ALL DEFERRED', listArticles, 'COMMIT'],
     ])
     expect(sessions[0]?.release).toHaveBeenCalledExactlyOnceWith()
+  })
+
+  it('keeps one connection request when a pool release listener starts a limited transaction as an unused connection goes back', async () => {
+    const { connect, pool, repository, sessions } = sessionPool()
+    const opening = connect.getMockImplementation()!
+    const grants: (() => void)[] = []
+    let ungranted = 0
+    const atOnce: number[] = []
+    // The pool hands out a connection only when the test grants a request.
+    connect.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          atOnce.push((ungranted += 1))
+          grants.push(() => {
+            ungranted -= 1
+            resolve(opening())
+          })
+        }),
+    )
+    const read = (signal: AbortSignal) =>
+      repository
+        .withTransactionLimits({ signal, statementTimeoutMs: 1_500 })
+        .transaction((transaction) => transaction.listArticles())
+
+    // A check gives up while its request is still queued.
+    const stop = new AbortController()
+    const first = read(stop.signal)
+    stop.abort(new DOMException('The check stopped waiting.', 'TimeoutError'))
+    await expect(first).rejects.toBe(stop.signal.reason)
+
+    // The connection that request brings goes back unused, and a `release` listener starts another
+    // limited transaction before `release()` returns.
+    let second: Promise<unknown> | undefined
+    pool.once('release', () => {
+      second = read(new AbortController().signal)
+    })
+    grants[0]!()
+    await vi.waitFor(() => expect(sessions[0]?.release).toHaveBeenCalledExactlyOnceWith())
+
+    // That transaction asked for its own connection, and the one handed back asked for no other.
+    expect(atOnce).toEqual([1, 1])
+    grants[1]!()
+    await expect(second).resolves.toEqual([])
+    expect(connect).toHaveBeenCalledTimes(2)
+    expect(ungranted).toBe(0)
+    expect(sessions.map(({ statements }) => statements)).toEqual([
+      [],
+      ['BEGIN', limit, 'SET CONSTRAINTS ALL DEFERRED', listArticles, 'COMMIT'],
+    ])
+    for (const { release } of sessions) expect(release).toHaveBeenCalledExactlyOnceWith()
   })
 
   it('asks a free pool for one connection at a time, and fails each limited transaction waiting on a request that fails', async () => {
