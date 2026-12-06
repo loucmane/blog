@@ -74,3 +74,15 @@ Unchanged. Step 8 (`:236`) links to the requirement and its check and says to ru
 ## Sandbox notes
 
 - The untracked dotfiles at the worktree root and the untracked `.claude/*` entries were there before this lane. They are sandbox artifacts, not lane changes, and must not be committed.
+
+## Fix round 1 — 2026-12-06
+
+Source: Codex review blog-bs18 (`/home/loucmane/scratch/blog-ej4b/review-r1.md`), HOLD on `238c431`. Only the two paragraphs at `docs/deployment/container.md:66` and `:68` changed, by one sentence per finding. Uncommitted.
+
+- Finding 1, relative paths and the master's context (`docs/deployment/container.md:66`): the `-T` command, and each nginx command after it, runs inside the master's container or mount namespace and from its working directory (`/proc/<pid>/cwd`), or with a relative `-p` or `-c` first made absolute as the master resolved it. A new sentence takes the exact arguments from the launch definition (the unit's `ExecStart` or the container's command), not from the flattened `ps` line.
+- Finding 2, configuration changing during the check (`docs/deployment/container.md:68`): two matching `-T` dumps prove nothing if a writer could change the files between them, so the configuration and its includes stay unchanged from the first `-T` until the checks pass, with other deploys and configuration writers held off.
+- Finding 3, Caddy rendering context (`docs/deployment/container.md:68`): for a restart, the service must render what was inspected. Adapt with the service's own environment, or have the service load the adapted JSON that was inspected, and keep its files and environment unchanged until the check is done.
+- Follow-ups (`docs/deployment/container.md:66` and `:68`): both `ps` examples name procps, and `-T` is described as printing every configuration file it reads. The launch-definition sentence covers the argument-boundary follow-up.
+- Deviation from the brief, for the reviewer: the brief offered `/proc/<pid>/cmdline` as a source that keeps argument boundaries. On Linux, nginx writes its `nginx: master process …` title over its own argv memory, and that memory is what `/proc/<pid>/cmdline` returns and `ps -o args` prints, so it loses the same boundaries. The text says so. Instead, the launch-definition arguments are checked against the `ps` line, so they still bind to the running master; a unit edited without a restart would otherwise go unseen. Drop that check if unwanted.
+- Behaviour relied on, from the proxies' documentation and source; neither proxy was run: nginx resolves a relative `-c` against its prefix and a relative prefix against its working directory. Caddy substitutes `{$NAME}` environment variables when it adapts a Caddyfile.
+- Checks: `prettier --check docs/deployment/container.md docs/worklog/blog-ej4b.md` (Node 24.18.0 by absolute path) passes; `git diff --check` is clean. `docs/deployment/runbooks/deployment.md` is unchanged.
