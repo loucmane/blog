@@ -330,3 +330,129 @@ The old bounds (at least 1,450 ms, under 2,500 ms) accepted both.
   - So the cases now prove PostgreSQL's own statement limit, not the health timer.
 - **Host gates, Node 24.18.0:** static passed; contract passed 29; unit with coverage passed 3,169; `pnpm test:content:integration` passed 140/140.
 - **Review item 3 (`pg_trgm` in `public` on a fresh database):** this is the shared pattern of all 13 integration files that apply the content migrations. It is recorded as known and is out of scope here.
+
+## 2026-12-06 — Fix round 2 (review blog-6cy4: HOLD)
+
+- **First check.** `pwd` is this worktree, and `git log -1 --format=%h` is `f64576f`.
+- **The review.** `/home/loucmane/scratch/blog-4buh/review-r2.md` finds round 1's timeout finding resolved. It holds on one teardown point: the cleanup could leave a database operation running after the hook returned.
+  - The step deadline only ended the await (`:101` at `f64576f`).
+  - `pg_terminate_backend(pid, 1000)` (`:210`) returns false when the backend has not exited by then, and the result was discarded.
+  - `DROP SCHEMA` (`:215`) could then wait for that backend, and `admin.end()` (`:218`) for the admin client running the drop.
+  - So round 1's claim in this worklog, that the 1 s wait meant `DROP SCHEMA` could not block (Item 2, step 3), did not hold.
+- **Write set.** Only the test file and this worklog changed. No production code changed, and no commit or push was made. `git status` still lists the sandbox's untracked mount points, which were left alone.
+
+Line numbers in this section are those of `packages/web/src/server/database/health-probes.integration.test.ts` after this round, unless another file is named.
+
+### The fix: the schema drops on a session of its own
+
+**`afterEach`** (`:278-301`) ends the app pools as before. It then calls `dropSchema(schema, cleanup)` (`:294-295`), and ends the admin and observer pools last.
+
+**`dropSchema`** (`:138-194`) opens a `pg.Client` of its own, the cleanup session, named `<schema>_cleanup` (`cleanupSessionName`, `:133-136`). On it:
+
+1. **It ends the app sessions still connected** (`:165-171`): `pg_terminate_backend(pid)` for each session whose `application_name` is the schema.
+   - The filter now also requires the current database and leaves out the cleanup session's own pid. That is part of the review's second follow-up.
+2. **It waits for them to go** (`:172-186`). It looks at `pg_stat_activity` every 100 ms, for up to 5 s (`sessionsGone`, `:54-55`), until no app session is listed.
+   - Without a timeout, `pg_terminate_backend` only sends the signal. So the check is that the sessions are gone, not the function's result.
+   - A session still listed at 5 s fails the step: `Cleanup: the app sessions <pids> were still connected 5000 ms after pg_terminate_backend.` The drop still runs, within the limits below.
+3. **It drops the schema** (`:187-189`).
+4. **It ends the session** (`:191-193`).
+   - pg's `end()` destroys the socket at once when a statement is still running (pg 8.22.0, `lib/client.js:747-750`).
+   - If `end()` still has not finished within its step, the hook destroys the socket itself (`session.connection.stream.destroy()`).
+   - So no connection of the cleanup stays open once the hook returns.
+
+If the session cannot open, no statement runs on it (`:163-164`), since each would only wait for a connection. The failure is reported.
+
+**PostgreSQL bounds each statement of the cleanup session** (`cleanupLimits`, `:48-53`):
+
+- `lock_timeout` is 2 s and `statement_timeout` 5 s.
+  - pg sends both as startup parameters (`lib/client.js:549-553`). PostgreSQL applies them as `SET` would, before the session's first statement, so no cleanup statement runs without them.
+- A drop that waits for a lock, held by a session that stayed say, fails at 2 s with 55P03. Any statement ends by 5 s.
+  - Both are under `cleanupStepMs` (10 s), so PostgreSQL ends a statement before the hook stops waiting for it, and the hook reports PostgreSQL's error.
+- `connectionTimeoutMillis` is 5 s, so pg itself gives up a connection attempt that stalls.
+
+**The admin pool keeps no client.** The drop no longer runs on it, so ending it waits only for the cases' own clients, which the afterEach closes first.
+
+### Other teardown changes
+
+- **`Cleanup`** (`:116-131`) replaces the afterEach's local `attempt` and failure list.
+  - Each step still runs within `cleanupStepMs`, and its failure is kept, in order.
+  - `attempt` now also returns whether the step finished. `dropSchema` uses that twice: to skip the statements when the session did not open, and to destroy the socket when `end()` did not finish.
+- **`cleanupStep`'s comment** (`:94-98`) now says that failing a step only stops the wait, so each step bounds its own work.
+- **The afterEach's first comment** (`:279-280`) no longer says that every pool ends and the schema is dropped, the guarantee the review found broken. It now says what holds: one failed step does not skip the rest.
+- **57P01 from an app pool is expected during teardown** (`appPool`, `:217-221`).
+  - pg-pool's `end()` resolves as soon as it has asked its idle clients to close (pg-pool 3.14.0, `index.js:133-145` and `:172-188`), before their sessions are gone. Closing a client with `release(true)` is the same.
+  - The cleanup may end such a session first. pg-pool then emits `error` with 57P01 on the pool, which with no listener would be an uncaught error.
+  - The listener lets 57P01 through and rethrows anything else, as `restore-reconcile.integration.test.ts:105-107` does.
+  - Round 1's teardown had the same race, with a smaller gap, since the admin connection was already open.
+- **`appPool`** (`:205-224`) takes an optional schema, for the new case. The four cases call it as before.
+
+### The new case: the teardown, exercised
+
+`describe('teardown')` (`:503-547`) holds one case, which uses `dropSchema` on a second schema.
+
+**Setup:**
+
+- A second schema with one table, `held` (`:505-507`).
+- **A leaked client** (`:510-517`). A client of an app pool on that schema is never given back. It holds `held` in a transaction (`ACCESS SHARE`), as a client the code under test never gave back would. It records its `error` events.
+- **A blocker that is not an app session** (`:518-523`). An admin client holds `held` the same way. The cleanup ends only app sessions, so this one stands for a session that stayed.
+
+**Then `dropSchema` runs, timed** (`:524-527`). The case expects:
+
+- **exactly one failure, the drop's 55P03** (`:530`). So the wait step passed: the leaked client's session was gone before the drop;
+- **57P01 on the leaked client** (`:531`): the cleanup ended its session;
+- **a duration of at least the lock limit less 50 ms, and under `cleanupStepMs`** (`:532-533`): PostgreSQL's lock limit ended the drop, not the hook's timer;
+- **no session named for the schema or for its cleanup session** in `pg_stat_activity` (`:534-539`).
+  - This is checked at once. `end()` resolves only when the socket has closed. A backend clears its `pg_stat_activity` entry in its shared-memory exit callbacks, which run before the process-exit callback that closes its socket.
+
+**Afterwards** (`:540-545`):
+
+- In a `finally`, the case closes its clients, which ends their transactions and locks.
+- It then drops the schema with `dropSchema` again, which must report no failure.
+
+The four existing cases and their assertions are unchanged.
+
+### Mutations, reasoned through
+
+PostgreSQL could not be run here, so these are reasoned, not run.
+
+| Mutation | What fails in the new case |
+| --- | --- |
+| No `pg_terminate_backend` step. | The wait step fails at 5 s, and the drop then also waits for the leaked client: two failures, not one. There is no 57P01, and the leaked client's session is still listed. |
+| No `lock_timeout`. | The drop ends at the 5 s statement limit with 57014, not 55P03. |
+| Neither limit. | The drop's step gives up at 10 s with "did not finish", not 55P03. `end()` then destroys the socket. |
+| The cleanup session not ended. | Its session is still listed. |
+| No wait step: terminate, then drop at once. | **Not caught.** The leaked session ends within milliseconds, so the drop still waits only for the blocker. A session that outlives `pg_terminate_backend` cannot be made on demand on a real PostgreSQL, so the wait step's failure path is reasoned through, not exercised. |
+
+### Bounds
+
+- **The hook stays bounded.** Every step has a bound, and the cleanup session's statements end within PostgreSQL's limits.
+  - Once one statement on the cleanup session runs past its step, the next ones queue behind it, and `end()` then destroys the socket at once.
+  - So one run takes at most about 50 s, with PostgreSQL not answering at all. The hook's own 60 s timeout stays the outer bound.
+- **A bad case on a working PostgreSQL:** a leaked client, plus a drop that another session holds. The app pool's end takes about 10 s and the drop about 2 s, so about 12 s in all.
+
+### Known, unchanged
+
+- **A leaked client with no `error` listener.** As in round 1, when the code under test never gives a client back, the cleanup ends its session and pg emits `error` on that client.
+  - Nothing listens, so Vitest also reports an unhandled error. The run fails, as it should, and does not hang.
+  - The new case adds a listener to its own leaked client, so it reports none.
+- **The review's first follow-up**, the 1 s reach budget, is not in this round's brief.
+
+### Checks (worker, Node 24.18.0 by absolute path)
+
+| Check | Result |
+| --- | --- |
+| `prettier --write`, then `--check`, on the test file | Passed. `--write` left it unchanged, and `--check` passed after the last edit. |
+| ESLint, `--max-warnings 0`, on the test file | Passed. |
+| `tsc --noEmit` on `packages/web/tsconfig.json` and on `tsconfig.test.json` | Passed. |
+| `git diff --check` | Passed. |
+
+- **Not run here:** the integration test, which needs PostgreSQL. I did not try to reach PostgreSQL from this session. The coordinator runs the test on the host.
+- **Expected on the host:**
+  - this file now has 5 tests, so `pnpm test:content:integration` should count 141;
+  - the teardown case takes about 2.5 s, of which about 2 s is the drop waiting for the lock limit;
+  - cases 1 to 4 are unchanged.
+
+## 2026-12-06 — coordinator host verification of fix round 2
+
+- **`health-probes.integration.test.ts`:** 5/5 on PostgreSQL 18, twice in a row at host load about 10, including the new teardown case.
+- **Host gates, Node 24.18.0:** static passed; contract passed 29; unit with coverage passed 3,169; `pnpm test:content:integration` passed 141/141, which is 136 plus 5.

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-import { Pool, type PoolClient } from 'pg'
+import { Client, Pool, type PoolClient } from 'pg'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -45,6 +45,14 @@ const settling = { interval: 100, timeout: 5_000 }
  * waits for every client it handed out, so a client never given back would hang it.
  */
 const cleanupStepMs = 10_000
+/**
+ * The limits of the cleanup session (`dropSchema`). PostgreSQL ends each of its statements within
+ * `statementMs`, and each wait for a lock within `lockMs` (55P03), before `cleanupStepMs` would
+ * stop waiting for it. pg gives up a connection attempt after `connectMs`.
+ */
+const cleanupLimits = { connectMs: 5_000, lockMs: 2_000, statementMs: 5_000 }
+/** How often, and for how long, the cleanup looks for the app sessions it ended to be gone. */
+const sessionsGone = { interval: 100, timeout: 5_000 }
 
 /** The clients a pool has checked out and idle, and the requests waiting for one. */
 function poolState(pool: Pool) {
@@ -85,7 +93,8 @@ function expectEndedByPostgres(
 
 /**
  * Runs one cleanup step, and fails it when it is still running after `cleanupStepMs`, so the
- * steps after it still run. A step given up may still fail later; that failure is not unhandled.
+ * steps after it still run. Failing it only stops the wait, so a step also bounds its own work
+ * (`dropSchema`). A step given up may still fail later; that failure is not unhandled.
  */
 async function cleanupStep(label: string, step: () => Promise<unknown>): Promise<void> {
   const running = Promise.resolve().then(step)
@@ -104,6 +113,86 @@ async function cleanupStep(label: string, step: () => Promise<unknown>): Promise
   }
 }
 
+/** A cleanup: its steps, each run with `cleanupStep`, and the failures they reported. */
+class Cleanup {
+  /** Each failure, in order. */
+  readonly failures: unknown[] = []
+
+  /** Runs `step`, and keeps its failure. True when it finished in time. */
+  async attempt(label: string, step: () => Promise<unknown>): Promise<boolean> {
+    try {
+      await cleanupStep(label, step)
+      return true
+    } catch (error) {
+      this.failures.push(error)
+      return false
+    }
+  }
+}
+
+/** The application_name of the session that drops `schema`. */
+function cleanupSessionName(schema: string): string {
+  return `${schema}_cleanup`
+}
+
+/**
+ * Drops `schema` on a session of its own, once no app session of it is connected: a client never
+ * given back keeps its session, which may hold the schema's tables, so the drop would wait for it.
+ *
+ * - The app sessions still connected are ended, and the drop runs once a look at pg_stat_activity
+ *   finds none. `pg_terminate_backend` only sends the signal, so its result is not the check. A
+ *   session still connected after `sessionsGone.timeout` fails that step, by pid.
+ * - PostgreSQL bounds each statement of the session (`cleanupLimits`), so even with a session
+ *   still there, the drop fails at the lock limit (55P03) rather than wait for it.
+ * - The session is a client of its own, not a pool's, so no pool waits for it. pg's `end()`
+ *   closes its socket at once when a statement still runs, and when even that does not finish,
+ *   the socket is destroyed. No connection of it stays open once this returns.
+ */
+async function dropSchema(schema: string, cleanup: Cleanup): Promise<void> {
+  const session = new Client({
+    application_name: cleanupSessionName(schema),
+    connectionString: databaseUrl,
+    connectionTimeoutMillis: cleanupLimits.connectMs,
+    lock_timeout: cleanupLimits.lockMs,
+    statement_timeout: cleanupLimits.statementMs,
+  })
+  // An error no statement reports, such as the server ending the session, is a failure too.
+  session.on('error', (error) => {
+    cleanup.failures.push(error)
+  })
+  // A session that could not open runs no statement: it would only wait for a connection.
+  if (await cleanup.attempt('opening the cleanup session', () => session.connect())) {
+    await cleanup.attempt('ending the app sessions still connected', () =>
+      session.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE application_name = $1 AND datname = current_database() AND pid <> pg_backend_pid()`,
+        [schema],
+      ),
+    )
+    await cleanup.attempt('waiting for the app sessions to go', () =>
+      vi.waitFor(async () => {
+        const { rows } = await session.query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity
+           WHERE application_name = $1 AND datname = current_database() AND pid <> pg_backend_pid()`,
+          [schema],
+        )
+        if (rows.length > 0) {
+          const pids = rows.map(({ pid }) => pid).join(', ')
+          throw new Error(
+            `Cleanup: the app sessions ${pids} were still connected ${sessionsGone.timeout} ms after pg_terminate_backend.`,
+          )
+        }
+      }, sessionsGone),
+    )
+    await cleanup.attempt('dropping the schema', () =>
+      session.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`),
+    )
+  }
+  if (!(await cleanup.attempt('ending the cleanup session', () => session.end()))) {
+    session.connection.stream.destroy()
+  }
+}
+
 describe('the database and job-queue health probes on PostgreSQL, with articles locked', () => {
   let admin: Pool
   let observer: Pool
@@ -114,15 +203,21 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
   let ownCheckouts: Set<PoolClient>
 
   /**
-   * An application pool on this test's schema, ended after the test. Its sessions carry the
-   * schema's name as their application_name, so pg_stat_activity tells them from the test's own.
+   * An application pool on this test's schema, or on `onSchema`, ended after the test. Its
+   * sessions carry the schema's name as their application_name, so pg_stat_activity tells them
+   * from the test's own.
    */
-  function appPool(max: number): Pool {
+  function appPool(max: number, onSchema = schema): Pool {
     const created = new Pool({
-      application_name: schema,
+      application_name: onSchema,
       connectionString: databaseUrl,
       max,
-      options: `-c search_path=${schema}`,
+      options: `-c search_path=${onSchema}`,
+    })
+    // Closing a client returns before its session is gone, so `dropSchema` may end that session
+    // first. Its pool then reports it (57P01), as expected.
+    created.on('error', (error: Error & { code?: string }) => {
+      if (error.code !== '57P01') throw error
     })
     pools.push(created)
     return created
@@ -181,44 +276,28 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
   }, 60_000)
 
   afterEach(async () => {
-    // Every step runs, each within `cleanupStepMs`, even when an earlier one failed or hung, so
-    // every pool ends and the schema is dropped. The first failure is reported after the last step.
-    const failures: unknown[] = []
-    const attempt = async (label: string, step: () => Promise<unknown>) => {
-      try {
-        await cleanupStep(label, step)
-      } catch (error) {
-        failures.push(error)
-      }
-    }
+    // Every step runs, each within `cleanupStepMs`, even when an earlier one failed or hung, so one
+    // failure does not skip the rest. The first failure is reported after the last step.
+    const cleanup = new Cleanup()
     // A case that failed or ran out of time may still hold a client of its own, the lock holder
     // included: close it, so no pool waits for it and its lock goes with it.
     for (const client of ownCheckouts) client.release(true)
     ownCheckouts.clear()
     await Promise.all(
       pools.map((each, index) =>
-        attempt(`ending app pool ${index + 1}, which waits for each client it handed out`, () =>
-          each.end(),
+        cleanup.attempt(
+          `ending app pool ${index + 1}, which waits for each client it handed out`,
+          () => each.end(),
         ),
       ),
     )
-    // A client the code under test never gave back keeps its session, which may hold the
-    // schema's tables. End every app session still connected, and wait for it to go, so the drop
-    // cannot block.
-    await attempt('ending the app sessions still connected', () =>
-      admin.query(
-        'SELECT pg_terminate_backend(pid, 1000) FROM pg_stat_activity WHERE application_name = $1',
-        [schema],
-      ),
-    )
-    await attempt('dropping the schema', () =>
-      admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`),
-    )
+    // On a session of its own, not the admin pool's, so the admin pool keeps no client for it.
+    await dropSchema(schema, cleanup)
     await Promise.all([
-      attempt('ending the admin pool', () => admin.end()),
-      attempt('ending the observer pool', () => observer.end()),
+      cleanup.attempt('ending the admin pool', () => admin.end()),
+      cleanup.attempt('ending the observer pool', () => observer.end()),
     ])
-    if (failures.length > 0) throw failures[0]
+    if (cleanup.failures.length > 0) throw cleanup.failures[0]
   }, 60_000)
 
   /**
@@ -420,4 +499,50 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
       expect(poolState(single)).toEqual({ checkedOut: 0, idle: 1, waiting: 0 }),
     )
   }, 60_000)
+
+  describe('teardown', () => {
+    it('ends the app session of a client never given back, gives up a drop another session blocks at the lock limit, and leaves no session behind', async () => {
+      // A second schema with one table, which this case drops with `dropSchema` itself.
+      const other = `health_probes_${randomUUID().replaceAll('-', '')}`
+      await admin.query(`CREATE SCHEMA "${other}" CREATE TABLE held (id int)`)
+      const dropped = new Cleanup()
+      try {
+        // A client of an app pool on that schema, never given back, holds the table in a
+        // transaction, as code under test could leave one. Ending its session makes it report
+        // 57P01.
+        const leaked = await checkOut(appPool(1, other))
+        const leakedErrors: Error[] = []
+        leaked.on('error', (error) => {
+          leakedErrors.push(error)
+        })
+        // So does a session that is not an app session, as one the cleanup could not end would.
+        const blocker = await checkOut(admin)
+        for (const client of [leaked, blocker]) {
+          await client.query('BEGIN')
+          await client.query(`LOCK TABLE "${other}".held IN ACCESS SHARE MODE`)
+        }
+        const cleanup = new Cleanup()
+        const started = performance.now()
+        await dropSchema(other, cleanup)
+        const tookMs = performance.now() - started
+        // The app session was gone before the drop, which PostgreSQL then gave up at the lock
+        // limit, well before the cleanup would stop waiting for it.
+        expect(cleanup.failures).toEqual([expect.objectContaining({ code: '55P03' })])
+        expect(leakedErrors).toContainEqual(expect.objectContaining({ code: '57P01' }))
+        expect(tookMs).toBeGreaterThanOrEqual(cleanupLimits.lockMs - earlyMs)
+        expect(tookMs).toBeLessThan(cleanupStepMs)
+        // Neither the app session nor the cleanup session is still connected.
+        const { rows } = await observer.query(
+          'SELECT pid, application_name FROM pg_stat_activity WHERE application_name = ANY($1)',
+          [[other, cleanupSessionName(other)]],
+        )
+        expect(rows).toEqual([])
+      } finally {
+        // Closing the case's clients ends their transactions and locks, so the schema drops.
+        for (const client of [...ownCheckouts]) giveBack(client, true)
+        await dropSchema(other, dropped)
+      }
+      expect(dropped.failures).toEqual([])
+    }, 60_000)
+  })
 })
