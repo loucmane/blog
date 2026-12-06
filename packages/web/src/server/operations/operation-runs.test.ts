@@ -531,6 +531,54 @@ describe('operation runs', () => {
     expect(connect).toHaveBeenCalledTimes(5)
   })
 
+  it('keeps one connection request when a pool release listener starts a read as an unused connection goes back', async () => {
+    const { connect, query, release, write } = postgresPool([])
+    // As pg-pool does, the pool emits `release` from within `release()`, before it returns.
+    const pool = Object.assign(new EventEmitter(), { connect, query: write }) as EventEmitter &
+      OperationRunPool
+    release.mockImplementation(() => {
+      pool.emit('release')
+    })
+    const grants: (() => void)[] = []
+    let outstanding = 0
+    const atOnce: number[] = []
+    // The pool hands out a connection only when the test grants a request.
+    connect.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          atOnce.push((outstanding += 1))
+          grants.push(() => {
+            outstanding -= 1
+            resolve({ query, release })
+          })
+        }),
+    )
+    const store = new PostgresOperationRunStore(pool)
+
+    // A read gives up while its request still waits.
+    const stop = new AbortController()
+    const first = store.latest(stop.signal)
+    stop.abort(new DOMException('The check stopped waiting.', 'TimeoutError'))
+    await expect(first).rejects.toBe(stop.signal.reason)
+
+    // The connection that request brings goes back unused, and a `release` listener starts another
+    // read before `release()` returns: it finds no request pending and asks for its own.
+    let second: Promise<unknown> | undefined
+    pool.once('release', () => {
+      second = store.latest()
+    })
+    grants[0]!()
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce())
+
+    // That read's request is the only one: the connection handed back asked for no other.
+    expect(atOnce).toEqual([1, 1])
+    grants[1]!()
+    await expect(second).resolves.toEqual({ backup: null, restoreDrill: null })
+    expect([connect.mock.calls.length, outstanding]).toEqual([2, 0])
+    expect(query).toHaveBeenCalledOnce()
+    expect(release.mock.calls).toEqual([[], []])
+  })
+
   it('hands back unused, without a statement, a connection that comes as its read gives up', async () => {
     const caller = new AbortController()
     const { connect, pool, query, release } = postgresPool([])

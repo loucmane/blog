@@ -59,6 +59,19 @@ VALUES ($1, $2, $3, $4, $5, $6, $7)`
 // clock that ran ahead never hides a run recorded after it. The primary key's index serves that
 // order. Both statements go in one simple-protocol message, so they share an implicit
 // transaction: SET LOCAL limits this read alone, and the read costs one round trip.
+//
+// Recorded last means the highest `id` among the rows this read can see: the order in which the
+// runs' INSERTs took their `id`, not the order in which they committed. An INSERT takes its `id`
+// as it runs, and one that rolls back leaves that `id` unused. A run that took a lower `id` but
+// commits after a run of its kind that took a higher one is never read as the latest: until it
+// commits the read cannot see it, and once it has, its `id` is lower. So the latest run never
+// goes back to a lower `id`. The health check can rely on this order: each run is recorded by one
+// INSERT that commits as it ends, so the `id` order of two runs of a kind differs from their
+// commit order only when their INSERTs overlap. They were recorded at the same moment, either is a
+// fair latest run, and the next run recorded replaces it. Following commit order would mean
+// serializing a kind's recorders before they take an `id`, and nothing needs that. Migration 0011
+// notes its `operation_runs_latest_idx` as "by when it finished", which describes an earlier read;
+// an applied migration is checksummed, so its text stays as it is.
 const latestRuns = `SET LOCAL statement_timeout = '${latestRunsStatementTimeoutMs}ms';
 (SELECT kind, outcome, failure_reason, started_at, finished_at, rpo_ms, rto_ms
   FROM operation_runs WHERE kind = 'backup' ORDER BY id DESC LIMIT 1)
@@ -103,7 +116,9 @@ function requestConnection(pool: OperationRunPool, checkout: Checkout): void {
       const waiter = checkout.waiters.shift()
       if (waiter === undefined) connection.release()
       else waiter.accept(connection)
-      if (checkout.waiters.length > 0) requestConnection(pool, checkout)
+      // Code that runs before `release()` returns, such as a pg-pool `release` listener, may start
+      // a read: it finds no request and asks for its own, so ask for no other.
+      if (checkout.waiters.length > 0 && !checkout.requested) requestConnection(pool, checkout)
     },
     (error: unknown) => {
       checkout.requested = false

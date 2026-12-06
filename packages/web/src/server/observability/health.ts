@@ -46,8 +46,9 @@ export type HealthReason =
  * (`needs_attention`) or wait too long (`backlog`). A backup or restore drill was never recorded
  * (`never_run`), its latest run failed (`last_run_failed`), the drill missed a recovery target
  * (`targets_missed`), or the run is older than allowed (`stale`). A run that worked can also be
- * dated too far ahead: the time its age counts from is later than the site's clock by more than a
- * few minutes, so how old it is cannot be known (`clock_ahead`).
+ * dated too far ahead: its finish, the latest time it carries, is later than the site's clock by
+ * more than a few minutes, so how old it is cannot be known (`clock_ahead`), even when the time its
+ * age counts from is not ahead.
  */
 export type HealthFinding =
   | 'backlog'
@@ -72,8 +73,8 @@ export interface HealthCheckResult {
   /**
    * How old the state the check read is, in whole milliseconds: since the latest backup started,
    * which bounds the age of its snapshot, and since the latest restore drill finished. Absent for
-   * every other check, when nothing was recorded, and when that time is later than the site's clock
-   * by more than a few minutes, so the age is not known.
+   * every other check, when nothing was recorded, and when the run finished later than the site's
+   * clock by more than a few minutes, so the age is not known.
    */
   readonly ageMs?: number
   /** How long the check took; absent for a subsystem that is not configured. */
