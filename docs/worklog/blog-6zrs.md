@@ -319,3 +319,13 @@ The "before" rows reproduce the reviewer's finding: one connection held after a 
 | `git diff --check` | Passed. |
 
 **Left for the host:** `pnpm test:content:integration`, which runs the reworked case at `operation-runs.integration.test.ts:400`, and the standard gates.
+
+## 2026-12-06 — coordinator correction: the out-of-set wording moves to a companion bead
+
+- **What went wrong:** the fix round 1 brief widened `lanes.write_set` on this started bead, to add `jobs.ts` and `docs/deployment/backup-restore.md`. Lanes then put a recovery hold on every start in blog ("admitted write set changed").
+- **Why it can't be re-admitted:** `readmit-scope.py` refused, because `jobs.ts` is also in blog-tzxo's reservation, which stays until PR #180 merges.
+- **The correction:**
+  - the exact admitted write set is restored, which clears the hold;
+  - the two out-of-set edits are reversed, so both files again match 21c1bc0;
+  - the reversed wording is saved in `~/scratch/blog-6zrs/out-of-set-wording.diff`, for a companion bead to apply after #180 merges.
+- **What stays in this lane from fix round 1:** the test cleanup and the overlap wording at `postgres-operation-runs.ts:69`. The "Fix round 1" items for `jobs.ts:381-385` and `backup-restore.md:381-387` above are therefore not in this lane's final diff.
