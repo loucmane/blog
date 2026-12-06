@@ -1,0 +1,76 @@
+---
+classification: internal
+bead: blog-ej4b
+---
+
+# Proxy gate binding worklog
+
+## 2026-12-06 — why and route
+
+- Source: the last blog-ewmr review, blog-zyzd (`/home/loucmane/scratch/blog-ewmr/review-r4.md`). On 2026-12-05 the operator shipped blog-ewmr as is and filed the rest here.
+  - P2: an unqualified `nginx -T` or `nginx -t` reads the default configuration, while the service may start the serving master with `-c`, `-p` or `-g`. A service-manager reload then reloads that other configuration, with a clean log and fresh workers. So the gate could inspect and test one configuration while another serves.
+  - Follow-up: `caddy reload` uses the admin API, so "confirm that `caddy reload` of exactly the inspected file exited 0" cannot work where the admin interface is off.
+- Lane: Claude implementation worker, branch `codex/blog-ej4b-proxy-gate-bind-the-nginx-and-caddy-checks-to-the-serving-in`, base main `7f5b8c2`. Docs only. Nothing is committed or pushed.
+
+## 2026-12-06 — change (done, uncommitted)
+
+`docs/deployment/container.md`, "Check the proxy's configuration". Only the two paragraphs at `:66` and `:68` changed. The gate list (`:60-64`) and the probe text (`:70-90`) are unchanged; nothing in them contradicts the change.
+
+### `:66`, reading the configuration
+
+- "Read the effective configuration, not only the file you edited." This sentence is unchanged; only its colon became a full stop.
+- "For nginx, start from the serving master, inside the proxy's container if it runs in one: find its PID …, its binary (`/proc/<pid>/exe`) and its arguments."
+  - This names the instance whose configuration counts.
+  - nginx titles its master `nginx: master process <command line>`, so the `ps -o pid=,args= -C nginx` line shows the arguments it started with. The PID file the unit names is the other way in.
+  - `/proc/<pid>/exe` names the binary actually running, even when the master line shows a bare `nginx` resolved through `PATH`. Another binary has its own compiled default configuration path.
+  - The container clause closes the same gap from another side. Seen from the host, a containerised master's arguments name paths inside its container, so a host-side run would read the host's files.
+- "A service can start the master with `-c`, `-p` or `-g` options, and a plain `nginx -T` then reads the default configuration instead." This states the gap, so the operator knows why the plain command is not enough.
+- "So run that binary with the same arguments plus `-T`." This is the binding: the same binary and the same options resolve the same configuration file and include tree that the master re-reads on reload. It says "the same arguments" rather than listing `-c`, `-p` and `-g`, so that anything else on the master's command line, such as `-e`, is carried too.
+- The `proxy_pass` and `proxy_set_header` instruction and the `caddy adapt` sentence are unchanged.
+
+### `:68`, confirming it is in service
+
+- "For nginx, run the same binary and arguments with `-t`, and reload that master only after it passes, through its service manager or with the same binary and arguments plus `-s reload`."
+  - This binds the test to the master, as the brief asks.
+  - It also replaces the old unqualified `nginx -s reload`. `-s` finds the master through the `pid` path of the configuration it parses, so an unqualified one can signal a different master, or fail to find one.
+- "Check that the master's error log shows no failed reload after that moment, that a second run of the same `-T` command prints what you inspected, and that every worker process is a child of that master's PID and started after the reload (`ps -o ppid=,lstart=,args= -C nginx`)."
+  - "The master's error log": the log that master writes, which its own configuration or `-e` names. That is not always the default path.
+  - "A second run of the same `-T` command": the reload reads the files as they are at that moment. The same dump before and after it shows that the master loaded the files that were inspected. This answers r4's "verify the same files were loaded by that master". Without it, an edit between the dump and the reload would go unseen.
+  - "A child of that master's PID": this ties the fresh workers to the inspected master, as the brief asks. Fresh workers of another master no longer count, whether that master is another instance or the target of a service reload that went elsewhere. If the reload failed, the master keeps its old workers, and the `lstart` part fails.
+- "`caddy reload` itself uses that interface, so where the interface is off, the gate stays closed until you verify, through an available management path, that Caddy loaded exactly the inspected configuration and that nothing has changed it since."
+  - This replaces the fallback that could not work.
+  - Caddy's documentation for `caddy reload` says it works through the admin API, so the admin endpoint must not be disabled.
+  - As the brief asks, the sentence states the requirement, not a command.
+- "For example, restart Caddy through the service manager after checking that the unit's command line loads exactly the file you adapted, or enable the admin interface on localhost for the check."
+  - These are the brief's two examples.
+  - The restart example ties the file passed to `caddy adapt` to the serving instance through its unit's command line. That is the binding the nginx text gets from the master's arguments.
+- The live-configuration sentence, "Do the same on every proxy instance…", "If you cannot establish…, do not promote" and "Record the result with the release" are unchanged.
+
+### `docs/deployment/runbooks/deployment.md`
+
+Unchanged. Step 8 (`:236`) links to the requirement and its check and says to run the check after the switch. It does not restate the nginx or Caddy steps, so there is no wording to match.
+
+## Choices for the reviewer
+
+- `-t` is kept, although `-T` also tests. The brief and the old text both name it, and it is the test right before the reload.
+- These go slightly past the brief's letter, but each closes the same "inspect one, serve another" gap. Drop any of them if unwanted:
+  - the container clause;
+  - the second `-T` run;
+  - the bound `-s reload`;
+  - `/proc/<pid>/exe`.
+- Proxy behaviour relied on, from the proxies' documentation; neither proxy was run in this sandbox:
+  - nginx: `-T` is `-t` plus a dump of the configuration files. `-c`, `-p` and `-g` select the configuration file, prefix and global directives. The master's process title carries its command line. `-s` signals the PID from the `pid` file its parsed configuration names. Workers are children of the master.
+  - Caddy: `caddy reload` uses the admin API.
+
+## Check results
+
+| Check                                                                                                     | Result |
+| --------------------------------------------------------------------------------------------------------- | ------ |
+| `prettier --check docs/deployment/container.md docs/worklog/blog-ej4b.md` (Node 24.18.0 by absolute path) | pass   |
+| `git diff --check`                                                                                        | clean  |
+
+- Not run: the docs test suite (the brief asks only for prettier), and any live nginx or Caddy instance. No proxy is provisioned, and the sandbox has none.
+
+## Sandbox notes
+
+- The untracked dotfiles at the worktree root and the untracked `.claude/*` entries were there before this lane. They are sandbox artifacts, not lane changes, and must not be committed.
