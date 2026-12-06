@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   checkHealth,
   defaultHealthTimeoutMs,
+  type HealthCheckName,
   type HealthCheckResult,
 } from '../observability/health'
 import { createLogger } from '../observability/logger'
@@ -23,41 +24,27 @@ if (!databaseUrl) throw new Error('TASK42_DATABASE_URL is required for health pr
 /** The checks these cases probe. Every other check is not configured. */
 type ProbedCheck = 'database' | 'jobQueue'
 
-/**
- * How late a probe stalled behind the lock may answer: the health check's limit, with room for a
- * loaded host.
- */
-const boundMs = defaultHealthTimeoutMs + 500
+/** A health check's results, and each line it logged, parsed. */
+interface Checked {
+  readonly checks: Readonly<Record<HealthCheckName, HealthCheckResult>>
+  readonly logged: readonly Record<string, unknown>[]
+}
+
 /** PostgreSQL's statement timer and the check's clock are separate clocks: allow this much early. */
 const earlyMs = 50
+/**
+ * How often, and for how long, to look for a probe's read waiting for the lock. On a connection
+ * already open, the read gets there a few milliseconds after the check starts, and waits about
+ * 1.5 s.
+ */
+const reaching = { interval: 20, timeout: 1_000 }
 /** How long PostgreSQL may take to end a read it cancelled, and to drop that read's session. */
 const settling = { interval: 100, timeout: 5_000 }
-
-const logger = createLogger({ correlationId: 'health-probes-integration', sink: () => {} })
-
 /**
- * Ends whatever a failed expectation left open on a held client, then gives it back. A client that
- * cannot roll back is closed instead, so it never goes back to its pool mid-transaction.
+ * How long each cleanup step may run before it is reported and the next one runs. Ending a pool
+ * waits for every client it handed out, so a client never given back would hang it.
  */
-async function rollBackAndRelease(client: PoolClient): Promise<void> {
-  try {
-    await client.query('ROLLBACK')
-  } catch (error) {
-    client.release(true)
-    throw error
-  }
-  client.release()
-}
-
-/**
- * A check that gave up a read stalled behind the lock: down with `timeout`, no sooner than the
- * read's statement limit, and within the health check's limit.
- */
-function expectTimedOut(result: HealthCheckResult, limitMs: number, label: string): void {
-  expect(result, label).toMatchObject({ reason: 'timeout', status: 'down' })
-  expect(result.durationMs, label).toBeGreaterThanOrEqual(limitMs - earlyMs)
-  expect(result.durationMs, label).toBeLessThan(boundMs)
-}
+const cleanupStepMs = 10_000
 
 /** The clients a pool has checked out and idle, and the requests waiting for one. */
 function poolState(pool: Pool) {
@@ -68,12 +55,63 @@ function poolState(pool: Pool) {
   }
 }
 
+/**
+ * A check of a read that PostgreSQL ended at the read's statement limit, and not one the check
+ * stopped waiting for. Both are down with `timeout`, but they log differently. The check's own
+ * timer logs its limit (`timeoutMs`) and no error. A probe that ends first logs its own error, a
+ * `TimeoutError`, which these probes raise only for PostgreSQL's 57014 (`readAsReaderPages`,
+ * `withTransactionLimits`). The check took at least the read's statement limit, and less than its
+ * own.
+ */
+function expectEndedByPostgres(
+  checked: Checked,
+  name: ProbedCheck,
+  limitMs: number,
+  label: string,
+): void {
+  const result = checked.checks[name]
+  expect(result, label).toMatchObject({ reason: 'timeout', status: 'down' })
+  const lines = checked.logged.filter((line) => line.check === name)
+  expect(lines, label).toEqual([
+    expect.objectContaining({
+      error: expect.objectContaining({ name: 'TimeoutError' }),
+      message: 'health.check.timeout',
+    }),
+  ])
+  expect(lines[0], label).not.toHaveProperty('timeoutMs')
+  expect(result.durationMs, label).toBeGreaterThanOrEqual(limitMs - earlyMs)
+  expect(result.durationMs, label).toBeLessThan(defaultHealthTimeoutMs)
+}
+
+/**
+ * Runs one cleanup step, and fails it when it is still running after `cleanupStepMs`, so the
+ * steps after it still run. A step given up may still fail later; that failure is not unhandled.
+ */
+async function cleanupStep(label: string, step: () => Promise<unknown>): Promise<void> {
+  const running = Promise.resolve().then(step)
+  running.catch(() => undefined)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Cleanup: ${label} did not finish within ${cleanupStepMs} ms.`)),
+      cleanupStepMs,
+    )
+  })
+  try {
+    await Promise.race([running, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 describe('the database and job-queue health probes on PostgreSQL, with articles locked', () => {
   let admin: Pool
   let observer: Pool
   let pool: Pool
   let pools: Pool[]
   let schema: string
+  /** The clients a case checked out itself and has not given back. */
+  let ownCheckouts: Set<PoolClient>
 
   /**
    * An application pool on this test's schema, ended after the test. Its sessions carry the
@@ -90,9 +128,49 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
     return created
   }
 
+  /** A client of `from` for the case itself. Unless the case gives it back, afterEach closes it. */
+  async function checkOut(from: Pool): Promise<PoolClient> {
+    const client = await from.connect()
+    ownCheckouts.add(client)
+    return client
+  }
+
+  /**
+   * Gives back a client the case checked out, or closes it with `destroy`. One that afterEach has
+   * already closed, after the case failed or ran out of time, is left alone.
+   */
+  function giveBack(client: PoolClient, destroy = false): void {
+    if (ownCheckouts.delete(client)) client.release(destroy)
+  }
+
+  /**
+   * Ends whatever a failed expectation left open on a held client, then gives it back. A client
+   * that cannot roll back is closed instead, so it never goes back to its pool mid-transaction.
+   */
+  async function rollBackAndRelease(client: PoolClient): Promise<void> {
+    try {
+      await client.query('ROLLBACK')
+    } catch (error) {
+      giveBack(client, true)
+      throw error
+    }
+    giveBack(client)
+  }
+
+  /**
+   * Opens connections on `on` until `count` are idle, so the reads of the next check start at once
+   * rather than after opening a connection: a read's time is then its statement limit and a few
+   * round trips.
+   */
+  async function openIdleConnections(on: Pool, count: number): Promise<void> {
+    const clients = await Promise.all(Array.from({ length: count }, () => checkOut(on)))
+    for (const client of clients) giveBack(client)
+  }
+
   beforeEach(async () => {
     schema = `health_probes_${randomUUID().replaceAll('-', '')}`
     pools = []
+    ownCheckouts = new Set()
     admin = new Pool({ connectionString: databaseUrl, max: 1 })
     // Reads pg_locks and pg_stat_activity outside any transaction, so each read sees the sessions
     // as they are now: inside a transaction, pg_stat_activity keeps giving its first answer.
@@ -103,28 +181,57 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
   }, 60_000)
 
   afterEach(async () => {
-    // Each step runs even when an earlier one failed, so every pool ends and the schema is
-    // dropped. The first failure is reported after the last step.
+    // Every step runs, each within `cleanupStepMs`, even when an earlier one failed or hung, so
+    // every pool ends and the schema is dropped. The first failure is reported after the last step.
     const failures: unknown[] = []
-    const attempt = async (step: () => Promise<unknown>) => {
+    const attempt = async (label: string, step: () => Promise<unknown>) => {
       try {
-        await step()
+        await cleanupStep(label, step)
       } catch (error) {
         failures.push(error)
       }
     }
-    for (const each of pools) await attempt(() => each.end())
-    await attempt(() => admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`))
-    await attempt(() => admin.end())
-    await attempt(() => observer.end())
+    // A case that failed or ran out of time may still hold a client of its own, the lock holder
+    // included: close it, so no pool waits for it and its lock goes with it.
+    for (const client of ownCheckouts) client.release(true)
+    ownCheckouts.clear()
+    await Promise.all(
+      pools.map((each, index) =>
+        attempt(`ending app pool ${index + 1}, which waits for each client it handed out`, () =>
+          each.end(),
+        ),
+      ),
+    )
+    // A client the code under test never gave back keeps its session, which may hold the
+    // schema's tables. End every app session still connected, and wait for it to go, so the drop
+    // cannot block.
+    await attempt('ending the app sessions still connected', () =>
+      admin.query(
+        'SELECT pg_terminate_backend(pid, 1000) FROM pg_stat_activity WHERE application_name = $1',
+        [schema],
+      ),
+    )
+    await attempt('dropping the schema', () =>
+      admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`),
+    )
+    await Promise.all([
+      attempt('ending the admin pool', () => admin.end()),
+      attempt('ending the observer pool', () => observer.end()),
+    ])
     if (failures.length > 0) throw failures[0]
   }, 60_000)
 
   /**
-   * The health check of `probed` alone, with the probes `healthProbesFor` builds on `on`. Every
-   * other check is not configured, so each connection `on` hands out goes to a probed read.
+   * The health check of `probed` alone, with the probes `healthProbesFor` builds on `on`, and the
+   * lines it logged. Every other check is not configured, so each connection `on` hands out goes
+   * to a probed read.
    */
-  async function check(on: Pool, probed: readonly ProbedCheck[]) {
+  async function check(on: Pool, probed: readonly ProbedCheck[]): Promise<Checked> {
+    const logged: Record<string, unknown>[] = []
+    const logger = createLogger({
+      correlationId: 'health-probes-integration',
+      sink: (line) => logged.push(JSON.parse(line)),
+    })
     const probes = healthProbesFor(
       { pool: on, repository: new PostgresContentRepository(on) },
       undefined,
@@ -141,7 +248,7 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
       },
       { logger },
     )
-    return report.checks
+    return { checks: report.checks, logged }
   }
 
   /**
@@ -149,7 +256,7 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
    * migration could. That session is rolled back and given back afterwards, whatever `work` did.
    */
   async function whileArticlesLocked(work: () => Promise<void>): Promise<void> {
-    const holder = await admin.connect()
+    const holder = await checkOut(admin)
     try {
       await holder.query('BEGIN')
       await holder.query(`LOCK TABLE "${schema}".articles IN ACCESS EXCLUSIVE MODE`)
@@ -159,14 +266,13 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
     }
   }
 
-  /** The locks on `articles` that a session waits for. */
-  async function ungrantedArticleLocks(): Promise<number> {
+  /** The application sessions that wait for a lock on this schema's `articles`. */
+  async function waitingForArticles(): Promise<number> {
     const { rows } = await observer.query(
       `SELECT count(*)::int AS waiting FROM pg_locks l
-       JOIN pg_class c ON c.oid = l.relation
-       JOIN pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname = $1 AND c.relname = 'articles' AND NOT l.granted`,
-      [schema],
+       JOIN pg_stat_activity a ON a.pid = l.pid
+       WHERE l.relation = to_regclass($1) AND NOT l.granted AND a.application_name = $2`,
+      [`"${schema}".articles`, schema],
     )
     return rows[0].waiting
   }
@@ -182,25 +288,31 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
   }
 
   /**
-   * Waits until PostgreSQL has ended every read the probes gave up: no session waits for a lock on
-   * `articles`, and no application session runs a statement or holds a transaction open.
+   * Waits until PostgreSQL has ended every read the probes gave up: no application session waits
+   * for a lock on `articles`, runs a statement or holds a transaction open.
    */
   async function readsEnded(): Promise<void> {
     await vi.waitFor(async () => {
-      expect(await ungrantedArticleLocks()).toBe(0)
+      expect(await waitingForArticles()).toBe(0)
       expect(await busyAppSessions()).toBe(0)
     }, settling)
   }
 
-  it('ends a database probe stalled behind the lock within the check, and leaves no connection, lock wait or transaction behind', async () => {
+  it('ends a database probe stalled behind the lock at its own statement limit, within the check, and leaves no connection, lock wait or transaction behind', async () => {
     await whileArticlesLocked(async () => {
-      const { database } = await check(pool, ['database'])
-      expectTimedOut(database, databaseProbeStatementTimeoutMs, 'database')
-      // With the lock still held: the probe gave its connection up, and PostgreSQL ended its read.
+      await openIdleConnections(pool, 1)
+      const checking = check(pool, ['database'])
+      // The probe's read reaches the lock and waits there.
+      await vi.waitFor(async () => expect(await waitingForArticles()).toBe(1), reaching)
+      expectEndedByPostgres(await checking, 'database', databaseProbeStatementTimeoutMs, 'database')
+      // At once, with the lock still held: PostgreSQL took the read off the lock before it told
+      // the probe. Had the check stopped waiting first, the read would still wait here.
+      expect(await waitingForArticles(), 'reads waiting for the lock').toBe(0)
+      // The probe gave its connection up, and PostgreSQL ended its read.
       await vi.waitFor(() => expect(poolState(pool)).toMatchObject({ checkedOut: 0, waiting: 0 }))
       await readsEnded()
     })
-    expect((await check(pool, ['database'])).database).toMatchObject({ status: 'up' })
+    expect((await check(pool, ['database'])).checks.database).toMatchObject({ status: 'up' })
 
     // The probe's statement limit ends with its read: the session keeps its own setting.
     const single = appPool(1)
@@ -210,26 +322,39 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
     })
     const before = await session()
     expect(before.statementTimeout).not.toBe(`${databaseProbeStatementTimeoutMs}ms`)
-    expect((await check(single, ['database'])).database).toMatchObject({ status: 'up' })
+    expect((await check(single, ['database'])).checks.database).toMatchObject({ status: 'up' })
     expect(await session()).toEqual(before)
   }, 60_000)
 
-  it('ends both probes stalled behind the lock within the check three rounds in a row, and leaves the pool clean', async () => {
+  it('ends both probes stalled behind the lock at their own statement limits, within the check, three rounds in a row, and leaves the pool clean', async () => {
     await whileArticlesLocked(async () => {
       for (const round of [1, 2, 3]) {
-        const checks = await check(pool, ['database', 'jobQueue'])
-        expectTimedOut(checks.database, databaseProbeStatementTimeoutMs, `database, round ${round}`)
-        expectTimedOut(
-          checks.jobQueue,
+        // One for each read: the database probe's, and the job-queue probe's content and dead
+        // letters.
+        await openIdleConnections(pool, 3)
+        const checking = check(pool, ['database', 'jobQueue'])
+        // The database read and the job queue's content read reach the lock and wait there.
+        await vi.waitFor(async () => expect(await waitingForArticles()).toBe(2), reaching)
+        const checked = await checking
+        expectEndedByPostgres(
+          checked,
+          'database',
+          databaseProbeStatementTimeoutMs,
+          `database, round ${round}`,
+        )
+        expectEndedByPostgres(
+          checked,
+          'jobQueue',
           jobQueueProbeStatementTimeoutMs,
           `job queue, round ${round}`,
         )
+        expect(await waitingForArticles(), `reads waiting for the lock, round ${round}`).toBe(0)
         // No round leaves a connection, a lock wait or a transaction to the next.
         await vi.waitFor(() => expect(poolState(pool)).toMatchObject({ checkedOut: 0, waiting: 0 }))
         await readsEnded()
       }
     })
-    expect(await check(pool, ['database', 'jobQueue'])).toMatchObject({
+    expect((await check(pool, ['database', 'jobQueue'])).checks).toMatchObject({
       database: { status: 'up' },
       jobQueue: { status: 'up' },
     })
@@ -241,13 +366,33 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
     await admin.query(
       `ALTER TABLE "${schema}".outbox_events RENAME COLUMN dead_lettered_at TO dead_lettered_at_moved`,
     )
+    // Two open connections, one held here as a gate. The content read asks first and takes the
+    // idle one. The dead-letter read waits for the gate, so it can fail only once the content read
+    // waits for the lock.
+    const pair = appPool(2)
+    await openIdleConnections(pair, 2)
+    const gate = await checkOut(pair)
     await whileArticlesLocked(async () => {
-      const { jobQueue } = await check(pool, ['jobQueue'])
-      expect(jobQueue).toMatchObject({ reason: 'unavailable', status: 'down' })
-      expect(jobQueue.durationMs).toBeLessThan(jobQueueProbeStatementTimeoutMs)
+      const checking = check(pair, ['jobQueue'])
+      await vi.waitFor(async () => {
+        expect(await waitingForArticles()).toBe(1)
+        expect(pair.waitingCount).toBe(1)
+      }, reaching)
+      giveBack(gate)
+      const { checks, logged } = await checking
+      // The dead-letter read's failure ended the probe, before the content read's statement limit.
+      expect(checks.jobQueue).toMatchObject({ reason: 'unavailable', status: 'down' })
+      expect(logged).toEqual([
+        expect.objectContaining({
+          check: 'jobQueue',
+          error: expect.objectContaining({ code: '42703' }),
+          message: 'health.check.failed',
+        }),
+      ])
+      expect(checks.jobQueue.durationMs).toBeLessThan(jobQueueProbeStatementTimeoutMs)
       // Checked at once, not waited for: the probe closes the stalled read's connection before it
       // settles, where the read's own statement limit would close it only later.
-      expect(poolState(pool)).toMatchObject({ checkedOut: 0, waiting: 0 })
+      expect(poolState(pair)).toMatchObject({ checkedOut: 0, waiting: 0 })
       // PostgreSQL still ends that read, whose connection was closed while it waited for the lock.
       await readsEnded()
     })
@@ -255,10 +400,10 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
 
   it('keeps one pending checkout for repeated job-queue probes on a pool with nothing to hand out', async () => {
     const single = appPool(1)
-    const held = await single.connect()
+    const held = await checkOut(single)
     try {
       for (const round of [1, 2, 3, 4, 5]) {
-        const { jobQueue } = await check(single, ['jobQueue'])
+        const { jobQueue } = (await check(single, ['jobQueue'])).checks
         expect(jobQueue, `round ${round}`).toMatchObject({ reason: 'timeout', status: 'down' })
         // pg-pool cannot withdraw a request: the probes share one and never add another.
         expect(single.waitingCount, `round ${round}`).toBeLessThanOrEqual(1)
@@ -270,7 +415,7 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
     await vi.waitFor(() =>
       expect(poolState(single)).toEqual({ checkedOut: 0, idle: 1, waiting: 0 }),
     )
-    expect((await check(single, ['jobQueue'])).jobQueue).toMatchObject({ status: 'up' })
+    expect((await check(single, ['jobQueue'])).checks.jobQueue).toMatchObject({ status: 'up' })
     await vi.waitFor(() =>
       expect(poolState(single)).toEqual({ checkedOut: 0, idle: 1, waiting: 0 }),
     )

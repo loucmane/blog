@@ -23,6 +23,8 @@ bead: blog-4buh
 
 ## Part A: the lock cases as a committed integration test
 
+Fix round 1, below, changed cases 1 to 3, the helpers and the cleanup. The line numbers in this part are those of `08ca136`.
+
 ### The file
 
 - The new file is `packages/web/src/server/database/health-probes.integration.test.ts`.
@@ -152,7 +154,7 @@ The reviewed wording from `/home/loucmane/scratch/blog-6zrs/out-of-set-wording.d
   - case 4 about 10 s: five probes at 2 s each.
 - **The file alone.** With the Compose services up, set:
   - `TASK42_CONTENT_INTEGRATION=1`;
-  - `TASK42_DATABASE_URL=postgresql://task42:task42-local-password@127.0.0.1:25442/magazine`.
+  - `TASK42_DATABASE_URL`, for the Compose PostgreSQL that `packages/web/tests/content/docker-compose.yml` defines.
 
   Then run `pnpm exec vitest run packages/web/src/server/database/health-probes.integration.test.ts`.
 
@@ -168,3 +170,163 @@ No full suite was run, as the brief asks.
 - **`health-probes.integration.test.ts`:** 4/4 on the Compose PostgreSQL 18, twice in a row with host load at about 10–13, and again inside the full suite.
 - **Host gates, Node 24.18.0:** static passed; contract passed 29; unit with coverage passed 3,169; `pnpm test:content:integration` passed 140/140 (136 plus the 4 new cases).
 - **Part B:** identical to the reviewed wording in `~/scratch/blog-6zrs/out-of-set-wording.diff`.
+
+## 2026-12-06 — Fix round 1 (review blog-k6es: HOLD)
+
+- **First check.** `pwd` is this worktree, and `git log -1 --format=%h` is `08ca136`.
+- **The review file.** `/home/loucmane/scratch/blog-4buh/review-r1.md` holds only `NO VERDICT`. I worked from the fix brief in the bead's design, which lists the review's findings.
+- **Write set.** Only the test file and this worklog changed. No production code changed, and no commit or push was made.
+
+Line numbers in this section are those of `packages/web/src/server/database/health-probes.integration.test.ts` after this round, unless another file is named.
+
+### Item 1: cases 1 and 2 prove PostgreSQL's own statement limit ended the read
+
+**Two paths, one result.** A probe stalled behind the lock ends `down` with `timeout` in either of two ways:
+
+- PostgreSQL cancels the read at its statement limit, 1.5 s (57014). The probe then rejects with a `TimeoutError` (`runtime.ts:153`, `postgres-content-repository.ts:1232`).
+- The check's own timer fires at `defaultHealthTimeoutMs`, 2 s, and aborts the probe (`health.ts:165-169`).
+
+The old bounds (at least 1,450 ms, under 2,500 ms) accepted both.
+
+**The log line names the path** (`expectEndedByPostgres`, `:58-84`):
+
+- `check` (`:224-252`) now gives `checkHealth` a logger whose sink keeps each line, parsed.
+- The two paths log differently:
+  - the timer path logs `health.check.timeout` with `timeoutMs` and no error (`health.ts:167`);
+  - the probe path logs the same message with the probe's error instead (`health.ts:181`).
+- So each check must log exactly one line: `health.check.timeout`, with `error.name` `TimeoutError` and no `timeoutMs` (`:74-81`).
+- Each probe raises a `TimeoutError` only when PostgreSQL answered 57014. When the check's timer aborts a probe, the probe rejects with an `AbortError` instead.
+- The 57014 itself never reaches the log: both probes replace it with a `TimeoutError` that has no `cause`.
+- `durationMs` must be at least the statement limit less 50 ms, as before, and now under `defaultHealthTimeoutMs`, not 500 ms over it. `boundMs` is gone.
+  - That bound alone is not the proof. Node's timers count whole milliseconds on the event loop's clock, so the timer path can report just under 2,000 ms. The log line is the proof.
+
+**PostgreSQL's cancel, seen on the server:**
+
+- **While the check runs,** `vi.waitFor` sees the probe's read wait for the lock on `<schema>.articles`.
+  - Case 1 expects one app session there (`:306`).
+  - Case 2 expects two (`:337`): the database read and the job queue's content read.
+  - It polls with `reaching` (`:35-40`): every 20 ms, for up to 1 s. The reads wait about 1.5 s.
+- **Right after the check returns,** with the lock still held, the case checks at once, without waiting, that no app session waits for that lock (`:310`, `:351`).
+  - PostgreSQL takes a cancelled read off the lock's queue (`LockErrorCleanup`) before it reports the 57014. So once the probe has its `TimeoutError`, the wait is gone.
+  - The check's timer closes the connection on the client side only. PostgreSQL does not notice that during a lock wait: the fixture sets no `client_connection_check_interval`, so it is 0, PostgreSQL's default. On that path the read would still be waiting.
+- **`waitingForArticles`** (`:269-278`) counts app sessions, by `application_name`, holding an ungranted lock on `to_regclass('"<schema>".articles')`. It replaces `ungrantedArticleLocks`, in `readsEnded` too.
+
+**Margins on a loaded host:**
+
+- No margin tells the two paths apart: the log line and the lock state do.
+- The one timing condition left is the property itself: the read must end before the check's 2 s limit, 500 ms after its statement limit.
+- To keep opening a connection out of those 500 ms, each check now starts on connections already open. `openIdleConnections` (`:160-168`) opens them and gives them back.
+  - Case 1 opens one (`:303`).
+  - Case 2 opens three before each round (`:334`), since each round closes the two cancelled reads' connections.
+- What remains is the statement limit plus a few round trips: about 1.5 s, against the 2 s limit.
+
+**Mutations, reasoned through.** PostgreSQL could not be run here.
+
+| Mutation | What fails |
+| --- | --- |
+| The statement limit removed: no `SET LOCAL` in `databaseProbeReads` or in `inTransaction`. | The check's timer ends the probe at 2 s. Its line has `timeoutMs` and no error, so `expectEndedByPostgres` fails. Right after, the read still waits for the lock, so the check at `:310` or `:351` fails too. |
+| The limit raised above the check's, say to 2,500 ms. | The same. The timer wins at 2 s, and at that moment the read still waits, until 2.5 s. |
+| The limit set just under 2 s, say 1,990 ms. | PostgreSQL's answer and the timer race, so the case may pass or fail. That value leaves no margin. The 500 ms gap in `runtime.ts:59-77` exists to prevent it, and this case cannot pin it. |
+| 57014 no longer mapped to a `TimeoutError`. | The check is `unavailable`, not `timeout`. |
+| `SET` instead of `SET LOCAL`. | Case 1's last part catches it, unchanged: the session's own `statement_timeout` changes. |
+
+- **What the old case 1 caught.** It caught a removed limit only indirectly: `readsEnded`, run while the lock is held, would wait 5 s for a read that never ends.
+- **What it missed.** It missed a limit raised above the check's but under about 7 s. The timer gives `timeout` at 2 s, and PostgreSQL then ends the read within `readsEnded`'s 5 s.
+
+### Item 2: teardown cannot hang on a leaked checkout
+
+**The cases' own checkouts are tracked** (`ownCheckouts`, `:113-114`):
+
+- `checkOut` (`:131-136`) adds each client a case checks out itself:
+  - the lock holder;
+  - the held clients of cases 3 and 4;
+  - the connections `openIdleConnections` opens.
+- `giveBack` (`:138-144`) takes a client out of the set, then releases it, or closes it with `destroy`.
+  - A client afterEach has already closed is left alone, so none is released twice.
+- `rollBackAndRelease` (`:146-158`) now gives back through `giveBack`.
+
+**`afterEach`** (`:183-222`) has five steps:
+
+1. It closes any client a case still holds with `release(true)` (`:196`), which also ends the holder's lock. This covers, for example, a case that timed out before its `finally` ran.
+2. It ends every app pool, at the same time.
+3. On the admin pool, it ends every app session still connected, by `application_name`, with `pg_terminate_backend(pid, 1000)` (`:208-213`).
+   - It waits up to 1 s for each session to go, so `DROP SCHEMA` cannot block on one.
+4. It drops the schema.
+5. It ends `admin` and `observer`, at the same time.
+
+**Each step is bounded** by `cleanupStep` (`:86-105`):
+
+- After `cleanupStepMs` (10 s, `:43-47`), the step fails with `Cleanup: <step> did not finish within 10000 ms.`, and the next step runs.
+- A step given up has a rejection handler, so a late failure is not unhandled.
+- There are at most four steps in a row, so 40 s at worst, inside the hook's 60 s.
+- As before, the first failure is thrown after the last step.
+
+**Known limit.** Suppose code under test leaks a client with no query running. Step 3 ends its session, and pg emits an `error` event on that client, which nothing listens to. Vitest then also reports an unhandled error. The run still fails, and does not hang.
+
+### Item 3: the sibling-cancel case now makes sure the content read reached the lock
+
+**Why the old case was not robust:**
+
+- The content read and the dead-letter read started together, on a pool of four.
+- On a loaded host, the dead-letter read could fail before the content read sent its statement.
+- The probe would then give up a transaction that never waited for the lock, and the case would still pass.
+
+**The case now uses a gate** (`:363-399`):
+
+- `pair` is a pool of two. Both connections are opened first, and the case holds one as a gate (`:372-374`).
+- The probe's content read asks for a connection first, so it takes the idle one and waits for the lock.
+  - `jobRecordSource.read` (`jobs.ts:148-158`) starts the content read first.
+  - Limited transactions share one pool request, served oldest first (`postgres-content-repository.ts:1041-1101`).
+- The dead-letter read's request waits in pg-pool for the gate.
+- With `vi.waitFor` (`:377-380`), the case sees one app session wait for the lock on `articles`, and `pair.waitingCount` at 1.
+- Only then does it give the gate back (`:381`), and the dead-letter read fails at once (42703).
+
+**New assertion.** The check's only log line is `health.check.failed` with `error.code` 42703 (`:385-391`), so it was the dead-letter read's failure that ended the probe.
+
+**As before:**
+
+- the check is `unavailable`;
+- `durationMs` is under the content read's statement limit;
+- the pool check runs at once: nothing checked out and nothing waiting;
+- `readsEnded` sees the lock wait end.
+
+**Timing.** The gate opens within the first `reaching` polls, tens of milliseconds after the read starts waiting. The content read would wait 1.5 s, so the dead-letter read fails long before.
+
+**The P1 regression is still caught.** Without the sibling cancel, the content read's connection stays checked out until its statement limit, so the immediate pool check fails.
+
+### Item 4: this worklog
+
+- "For the host" no longer carries the full fixture connection string.
+- It names `TASK42_DATABASE_URL` and points to `packages/web/tests/content/docker-compose.yml`.
+
+### Known, not in scope
+
+- **The review's item 3:** `pg_trgm` is installed in `public` on a fresh database.
+- Every integration file that applies the content migrations shares this pattern: 13 of them.
+- It is not new here, and it belongs to the shared fixture, not this lane.
+
+### Checks (worker, Node 24.18.0 by absolute path)
+
+| Check | Result |
+| --- | --- |
+| `prettier --write`, then `--check`, on the test file | Passed; `--write` left it unchanged. |
+| ESLint, `--max-warnings 0`, on the test file | Passed. |
+| `tsc --noEmit` on `packages/web/tsconfig.json` and on `tsconfig.test.json` | Passed. `tsconfig.test.json` covers the test file. |
+| `git diff --check` | Passed. |
+
+- **Not run here:** the integration test needs PostgreSQL, which the coordinator runs on the host.
+- **Expected times on the host:**
+  - case 1: about 1.5 s under the lock;
+  - case 2: about 4.5 s;
+  - case 3: the probe answers within tens of milliseconds of the gate opening, then up to about 1.5 s for PostgreSQL to end the read;
+  - case 4: about 10 s, unchanged.
+
+## 2026-12-06 — coordinator host verification of fix round 1
+
+- **`health-probes.integration.test.ts`:** 4/4 on PostgreSQL 18, twice in a row at host load about 6–7.
+- **A real mutation on the host:**
+  - `databaseProbeReads` was temporarily set to `SET LOCAL statement_timeout` = the limit + 1,000 ms (in `runtime.ts`), then restored; `runtime.ts` is unchanged.
+  - Cases 1 and 2 both failed: "expected [ … ] to deeply equal [ ObjectContaining … ]" on the log line. Each failed in about 2.1 s, and the teardown did not hang. Cases 3 and 4 passed.
+  - So the cases now prove PostgreSQL's own statement limit, not the health timer.
+- **Host gates, Node 24.18.0:** static passed; contract passed 29; unit with coverage passed 3,169; `pnpm test:content:integration` passed 140/140.
+- **Review item 3 (`pg_trgm` in `public` on a fresh database):** this is the shared pattern of all 13 integration files that apply the content migrations. It is recorded as known and is out of scope here.
