@@ -215,9 +215,11 @@ export class InMemoryOperationRunStore implements OperationRunStore {
 export const restoreDrillCadenceMs = 35 * 24 * 60 * 60 * 1000
 
 /**
- * How far ahead of the site's clock the time a run's age counts from may be while the run still
- * counts as just recorded: the clocks of two hosts that keep time differ by seconds, not minutes. A
- * run dated further ahead was recorded by a clock that ran ahead, so how old it is cannot be known.
+ * How far ahead of the site's clock a run's finish, the latest time it carries, may be while the
+ * run's age is still known: the clocks of two hosts that keep time differ by seconds, not minutes.
+ * A run that finished further ahead was recorded by a clock that ran ahead, so how old it is cannot
+ * be known, even when the time its age counts from (`runAgeFrom`) is not ahead. Within the
+ * allowance, a run whose age counts from a time ahead of the clock is just recorded: 0 old.
  */
 export const clockSkewAllowanceMs = 5 * 60_000
 
@@ -254,8 +256,8 @@ export function runAgeMs(run: OperationRun | null, now: Date): number | null {
 }
 
 /**
- * What the time a run's age counts from says about it: `clock_ahead` when its age is not known,
- * being dated too far ahead of `now`; `stale` when it is older than `limitMs`; otherwise nothing.
+ * What a run's age says about it: `clock_ahead` when its age is not known, the run having finished
+ * too far ahead of `now` (`runAgeMs`); `stale` when it is older than `limitMs`; otherwise nothing.
  */
 function ageFinding(
   run: OperationRun,
