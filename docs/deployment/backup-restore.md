@@ -378,12 +378,13 @@ is corrected. Each check holds a `status`, a `reason` from the fixed list below 
 degraded, `ageMs` once a run is recorded and its age is known, and the probe's `durationMs`. For
 `backup`, `ageMs` counts the milliseconds since the latest backup started. The backup takes its
 snapshot just after it starts, so this age never understates how old the recoverable point is.
-For `restoreDrill`, `ageMs` counts from when the latest drill finished. When that time, a
-backup's start or a drill's finish, is more than five minutes later than the site's clock
-(`clockSkewAllowanceMs`), a clock that ran ahead dated the run, and its age is not known:
-`ageMs` is left out, never reported as 0. A run dated ahead by five minutes or less counts as
-just recorded, with `ageMs` 0. Failure codes, timestamps, measurements, paths, keys, hosts, set
-names and counts stay out of the body.
+For `restoreDrill`, `ageMs` counts from when the latest drill finished. When a run's finish,
+the latest time it carries, is more than five minutes later than the site's clock
+(`clockSkewAllowanceMs`), a clock that ran ahead dated the run, and its age is not known, even
+for a backup whose start is not ahead: `ageMs` is left out, never reported as 0. Within those
+five minutes, a backup whose start or a drill whose finish is ahead of the site's clock counts
+as just recorded, with `ageMs` 0. Failure codes, timestamps, measurements, paths, keys, hosts,
+set names and counts stay out of the body.
 
 These checks never take the site `down`. A finding makes the overall status `degraded` and the
 endpoint still answers 200, which the container health check and
