@@ -406,31 +406,44 @@ describe('backup and restore-drill runs on PostgreSQL', () => {
         connect: () => Promise.reject(new Error('This store only records.')),
         query: (text, values) => connection.query(text, [...values]),
       })
+    // Ends whatever a failed expectation left open, then gives the connection back. A connection
+    // that cannot roll back is closed instead, so it never goes back to the pool mid-transaction.
+    const rollBackAndRelease = async (connection: PoolClient) => {
+      try {
+        await connection.query('ROLLBACK')
+      } catch (error) {
+        connection.release(true)
+        throw error
+      }
+      connection.release()
+    }
     const failed = run({ failureReason: 'checksum_mismatch', kind: 'backup', outcome: 'failed' })
     const succeeded = run({ kind: 'backup' })
+    // Each connection goes back on every path, or afterEach's pool.end() would wait for it: the
+    // first even when the second cannot be taken, and each whether or not the other rolls back.
     const first = await pool.connect()
-    const second = await pool.connect()
     try {
-      // The first recorder takes the lower id and keeps its transaction open. The second takes the
-      // higher id and commits first.
-      await first.query('BEGIN')
-      await recorder(first).record(failed)
-      await second.query('BEGIN')
-      await recorder(second).record(succeeded)
-      await second.query('COMMIT')
-      expect(await store.latest()).toEqual({ backup: succeeded, restoreDrill: null })
+      const second = await pool.connect()
+      try {
+        // The first recorder takes the lower id and keeps its transaction open. The second takes
+        // the higher id and commits first.
+        await first.query('BEGIN')
+        await recorder(first).record(failed)
+        await second.query('BEGIN')
+        await recorder(second).record(succeeded)
+        await second.query('COMMIT')
+        expect(await store.latest()).toEqual({ backup: succeeded, restoreDrill: null })
 
-      // The first commits last, but its id is lower: the run with the higher id stays the latest.
-      await first.query('COMMIT')
-      expect(await store.latest()).toEqual({ backup: succeeded, restoreDrill: null })
-      const inIdOrder = await pool.query('SELECT outcome FROM operation_runs ORDER BY id')
-      expect(inIdOrder.rows.map(({ outcome }) => outcome)).toEqual(['failed', 'succeeded'])
-    } finally {
-      // Ends whatever a failed expectation left open before the connections go back.
-      for (const connection of [first, second]) {
-        await connection.query('ROLLBACK')
-        connection.release()
+        // The first commits last, but its id is lower: the run with the higher id stays the latest.
+        await first.query('COMMIT')
+        expect(await store.latest()).toEqual({ backup: succeeded, restoreDrill: null })
+        const inIdOrder = await pool.query('SELECT outcome FROM operation_runs ORDER BY id')
+        expect(inIdOrder.rows.map(({ outcome }) => outcome)).toEqual(['failed', 'succeeded'])
+      } finally {
+        await rollBackAndRelease(second)
       }
+    } finally {
+      await rollBackAndRelease(first)
     }
   }, 60_000)
 })

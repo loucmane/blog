@@ -380,8 +380,8 @@ type OwnerBackupFinding = BackupFinding | Extract<HealthReason, 'unavailable'>
 export interface OwnerRecoveryCheck {
   /**
    * Milliseconds since the last backup started or the last drill finished, as the health check
-   * reports it (`runAgeMs`); null when none was recorded, it is unreadable, or that time is too far
-   * ahead of the site's clock for its age to be known.
+   * reports it (`runAgeMs`); null when none was recorded, it is unreadable, or the run finished too
+   * far ahead of the site's clock for its age to be known.
    */
   readonly ageMs: number | null
   /** What is wrong, as the health check reports it; null when nothing is. */

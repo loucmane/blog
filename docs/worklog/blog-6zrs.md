@@ -260,3 +260,62 @@ The backup branch is always `Index Scan Backward using operation_runs_pkey`, sto
 **Result:** the worker's expectation holds. `operation_runs_latest_idx` is used, through its leading `kind` column, and it is what keeps the sparse read cheap. Dropping it alone costs up to 606 buffers and about 3 ms at 50,000 rows. A `(kind, id)` index would save only hundredths of a millisecond. By the decision rule: **no change, and no follow-up migration.**
 
 **Host checks so far:** `operation-runs.integration.test.ts` 7/7 on PostgreSQL 18, including the two-connection id-order case. The full gates follow after the HQ host hold.
+
+## 2026-12-06 — Fix round 1 (review `blog-zmho`: HOLD on the two-connection test)
+
+- Claimed `blog-6zrs` in the same worktree. `pwd` and HEAD (`21c1bc0`) matched the brief. The untracked sandbox dotfiles are still there, still untouched.
+- `~/scratch/blog-6zrs/review-r1.md` holds only `NO VERDICT`. The review itself is in the notes of `blog-zmho` (closed, `gc.work_outcome=hold`). Its findings match the brief: one blocking finding, one wording follow-up, and the known skew wording.
+- Every edit is inside the widened write set. No migration, query or runtime code changed, and nothing was committed or pushed.
+
+### 1. [Blocking] The two-connection test gives both connections back on every path
+
+- **The defect** (`blog-zmho`; `operation-runs.integration.test.ts:411` and `:428` at `21c1bc0`). Both `pool.connect()` calls ran before the `try`, so a refused second checkout stranded the first connection. Once both were out, a rejected first `ROLLBACK` skipped both releases. Either way afterEach's `pool.end()` (`:49`) never finished and the schema drop (`:50`) never ran.
+- **The fix** (`operation-runs.integration.test.ts:409-447`):
+  - `rollBackAndRelease` (`:409-419`) rolls a connection back, then gives it back with a plain `release()`. When the `ROLLBACK` fails, it closes the connection with `release(true)` and rethrows. So the test still fails, and a connection never goes back to the pool inside a transaction.
+  - Nested `try/finally` (`:422-447`). The first connection is protected before the second is taken (`:424-426`). Each has its own `finally`: the second is cleaned up at `:443` and the first at `:446`, whatever happened to the other.
+  - The test's statements and assertions are unchanged. They are only indented one level, and one comment was rewrapped to stay within 100 columns.
+- **Probe, no database.** `/tmp/claude-1000/-home-loucmane-dev-blog-worktrees-blog-6zrs/6bda0fab-fc6f-4da9-bdea-ab701cfc1233/scratchpad/cleanup-probe.mjs` is session scratch, not in the repo.
+  - It copies the cleanup shape before and after the fix, with the test's statements stubbed.
+  - It runs that shape against the installed `pg` Pool (`pg@8.22.0`, `pg-pool@3.14.0`), using a client that can refuse a checkout or fail its `ROLLBACK`.
+  - After each scenario it calls `pool.end()` and waits up to 1 s.
+
+| Scenario | Before (`21c1bc0`) | After |
+| --- | --- | --- |
+| No fault | Passes; both returned; `end()` resolves | Passes; both returned; `end()` resolves |
+| An expectation fails | Its error; both returned; resolves | Its error; both returned; resolves |
+| Second checkout refused | Its error; 1 connection held; `end()` still pending | Its error; first returned; resolves |
+| First `ROLLBACK` fails | Its error; 2 held; pending | Its error; first closed, second returned; resolves |
+| Second `ROLLBACK` fails | Its error; 1 held; pending | Its error; second closed, first returned; resolves |
+| Both `ROLLBACK`s fail | First's error; 2 held; pending | First's error; both closed; resolves |
+
+The "before" rows reproduce the reviewer's finding: one connection held after a refused second checkout, and two after a failed first rollback. The integration test itself was not run here (no PostgreSQL in the sandbox). It is for the host's `pnpm test:content:integration`.
+
+### 2. Wording: the INSERTs overlap (`blog-zmho` follow-up)
+
+- `postgres-operation-runs.ts:68-74`. The old text said that two runs whose `id` order and commit order differ "were recorded at the same moment".
+- `:70-71` now say their INSERTs overlap, though the two may take their `id`s at different instants. Either run is then a fair latest run.
+- The rest of the paragraph was only rewrapped.
+
+### 3. Stale skew wording in the two newly admitted files
+
+- **`jobs.ts:381-385`** (`OwnerRecoveryCheck.ageMs`). It no longer says "that time", which for a backup meant its start. `ageMs` is now null when "the run finished too far ahead of the site's clock" (`:383-384`).
+- **`docs/deployment/backup-restore.md:381-387`.**
+  - The age is not known when "a run's finish, the latest time it carries" is more than five minutes ahead, "even for a backup whose start is not ahead".
+  - Within those five minutes, "a backup whose start or a drill whose finish is ahead of the site's clock" counts as just recorded, with `ageMs` 0 (`:384-386`).
+  - The old second sentence said "a run dated ahead by five minutes or less" counts as just recorded. That is wrong for a backup that started before the site's clock and finished up to five minutes ahead of it: such a backup is aged from its start, not given 0. The runbook now matches `clockSkewAllowanceMs` (`operation-runs.ts:217-223`).
+- Comments and docs only. No test pins either text: the only other matches are comments in `jobs.test.ts:736` and `operation-runs.test.ts:700`, and both are accurate for their cases, where every time a run carries is ahead.
+
+### Check results (worker, Node 24.18.0 by absolute path)
+
+| Check | Result |
+| --- | --- |
+| `tsc --noEmit --project tsconfig.test.json` (includes the integration test) | Passed. |
+| `tsc --noEmit --project packages/web/tsconfig.json` | Passed. |
+| ESLint `--max-warnings 0` on the lane's six TypeScript files | Passed. |
+| `prettier --check` on the three touched TypeScript files | Passed. |
+| `prettier --check` on `backup-restore.md` and this worklog | Flags only compact tables and `*…*` emphasis. In the runbook that is the reason table (`:415-426`), which this round did not touch; the edited paragraph is clean. In this worklog it is the earlier sections and the two new tables, which keep the file's compact style. `docs/` is outside the repo's `format:check` globs (`package.json:23`), so nothing was reformatted. |
+| Vitest on `operation-runs.test.ts` and `jobs.test.ts` (`--maxWorkers=2`), a sanity check, since the source changes are comment-only | 2 files, 39 tests passed. |
+| The cleanup probe above | All six scenarios end with no connection held and `pool.end()` resolved. The fault scenarios still throw. |
+| `git diff --check` | Passed. |
+
+**Left for the host:** `pnpm test:content:integration`, which runs the reworked case at `operation-runs.integration.test.ts:400`, and the standard gates.

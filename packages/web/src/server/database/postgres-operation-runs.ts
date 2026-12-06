@@ -67,11 +67,11 @@ VALUES ($1, $2, $3, $4, $5, $6, $7)`
 // commits the read cannot see it, and once it has, its `id` is lower. So the latest run never
 // goes back to a lower `id`. The health check can rely on this order: each run is recorded by one
 // INSERT that commits as it ends, so the `id` order of two runs of a kind differs from their
-// commit order only when their INSERTs overlap. They were recorded at the same moment, either is a
-// fair latest run, and the next run recorded replaces it. Following commit order would mean
-// serializing a kind's recorders before they take an `id`, and nothing needs that. Migration 0011
-// notes its `operation_runs_latest_idx` as "by when it finished", which describes an earlier read;
-// an applied migration is checksummed, so its text stays as it is.
+// commit order only when their INSERTs overlap, though the two may take their `id`s at different
+// instants. Either run is then a fair latest run, and the next run recorded replaces it. Following
+// commit order would mean serializing a kind's recorders before they take an `id`, and nothing
+// needs that. Migration 0011 notes its `operation_runs_latest_idx` as "by when it finished", which
+// describes an earlier read; an applied migration is checksummed, so its text stays as it is.
 const latestRuns = `SET LOCAL statement_timeout = '${latestRunsStatementTimeoutMs}ms';
 (SELECT kind, outcome, failure_reason, started_at, finished_at, rpo_ms, rto_ms
   FROM operation_runs WHERE kind = 'backup' ORDER BY id DESC LIMIT 1)
