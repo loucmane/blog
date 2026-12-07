@@ -20,7 +20,7 @@ bead: blog-krr4
 - No production code changed, and no commit, push or PR was made.
 - `git status` also lists untracked entries such as `.bashrc`, `.mcp.json` and some under `.claude/`. They are the sandbox's mount points, as in earlier lanes, and were left alone.
 
-Line numbers below, up to the coordinator host check, are those of the test file at `1925703`. Fix round 1, at the end, changes how the fixture pools track their connections; its line numbers are those after that round.
+Line numbers below, up to the coordinator host check, are those of the test file at `1925703`. Fix round 1, at the end, changes how the fixture pools track their connections; its line numbers are those after that round. Fix round 2's line numbers are those after round 2.
 
 ## The fix
 
@@ -177,11 +177,7 @@ PostgreSQL could not be run here. The rows marked *checked in memory* were run a
 
 ### Known, not changed
 
-- **A request still queued in a fixture pool is never served once the pool ends.** For example, a second observer read issued while a stalled one held the pool's connection.
-  - pg-pool rejects it with `timeout exceeded when trying to connect` once `connectMs` has passed since it was queued.
-  - It never reaches PostgreSQL and holds no connection, but it may reject shortly after `afterEach` returns.
-  - Its caller still handles the rejection: a `vi.waitFor` or the abandoned case.
-  - Before this change it would have stayed pending forever.
+- **Fixed in round 2 (below):** a request still queued in a fixture pool when the pool ended was never served. pg-pool failed it only once `connectMs` had passed since it was queued, which could be after `afterEach` returned. Ending a fixture pool now fails each such request at once.
 - **An idle fixture connection that the server ends unexpectedly** makes the pool emit `error`, which nothing listens to, as before. The run fails loudly. No teardown path ends a fixture session.
 - **Out of scope, as the bead says:** `pg_trgm` lands in `public` on a fresh database. That is the shared pattern of every integration file that applies the content migrations.
 
@@ -327,3 +323,139 @@ The case, run against four fixture pools:
 - **`health-probes.integration.test.ts`:** 8/8 on PostgreSQL 18, twice in a row, at load about 6 (27 s each).
 - **Host gates, Node 24.18.0:** static passed; contract passed 29; unit with coverage passed 3,169; `pnpm test:content:integration` passed 144/144.
 - **The regression** (worker's harness, kept outside the repo): it passes with this round's fix. It fails on 1925703 and on both partial fixes.
+
+## 2026-12-07 — Fix round 2
+
+**The findings** (review blog-wft4, `/home/loucmane/scratch/blog-krr4/review-r2.md`, HOLD):
+
+- **P2: queued fixture work outlived the teardown** (`:295` at `9bac2bc`).
+  - With two statements at once on a fixture pool, the first takes its one connection, and pg-pool queues the second (pg-pool 3.14.0, `index.js:200-233`).
+  - Once the pool is ending, pg-pool serves no queued request (`index.js:133-145`). It fails each only when `connectionTimeoutMillis` has passed since the request asked (`:219-225`), 5 s here.
+  - So `closeFixturePool` returned with no failure and no connection open, while the second statement was still pending. This was item 1 of "Known, not changed" above.
+- **P3: the in-memory case read the test database's settings** (`:268` and `:782` at `9bac2bc`).
+  - `FixturePool` always passed `connectionString: databaseUrl`.
+  - With `sslmode` in `TASK42_DATABASE_URL`, pg sends an SSLRequest first and takes the stand-in's `E` reply for a failed TLS negotiation (pg 8.22.0, `lib/connection.js:78-89`). The case got `There was an error establishing an SSL connection`, not 53300.
+
+**Scope.**
+
+- The first check passed: `pwd` is this worktree, and `git log -1 --format=%h` is `9bac2bc`.
+- Only the two admitted files changed: the test file and this worklog.
+- No commit or push.
+
+### The change
+
+- **Ending a fixture pool fails each request still waiting for its connection** (`FixturePool.end`, `:277-295`).
+  - It calls pg-pool's `end()`, then takes every request out of pg-pool's queue (`_pendingQueue`, `index.js:105`). It fails each with `The <role> pool ended while this request waited for its connection.`
+  - A queued request's callback clears its own timer (`index.js:211-214`), so no timer is left behind either.
+  - A statement's request fails its `query()` promise, and a checkout's fails its `connect()` promise. Both fail at once, before the teardown waits for the connections.
+  - `_pendingQueue` is not in pg's types, so it is read through a cast (`:288`). If a pg-pool upgrade renamed it, `end()` would throw, the step would fail, and the cleanup would report it. It would never pass silently.
+  - Every `end()` of a fixture pool does this, including one a case calls. `closeFixturePool`'s code is unchanged. Its doc comment (`:305-315`) and the class's (`:249`) now say this.
+- **Nothing else of a fixture pool can still be pending when the close returns.** A request is in one of three states:
+  - waiting in that queue: it now fails at once;
+  - opening its connection, or running a statement on it: that connection is in `open` from creation (round 1). pg fails a connection's statements before it reports the connection closed (`lib/client.js:198-223`). `closeFixturePool` waits for every connection to close, and destroys any that does not close within its step, as before;
+  - a checkout already handed out: its promise has settled.
+  - So a request still pending means a connection still open, and the cleanup reports that.
+- **`FixturePool` takes a connection, not a stream** (`:255-275`).
+  - The third parameter is now `connection: ClientConfig`, which defaults to `{ connectionString: databaseUrl }` (`:262`). It is spread first into the pool's config (`:266`), so the fixture limits, `Client` and `application_name` are as before.
+  - The PostgreSQL cases pass no third argument, so they connect as before.
+- **The stand-in has a plain connection of its own** (`refusingServer`, `:800-819`).
+  - It sets `host`, `port`, `user` and `database` explicitly, with `ssl: false` and the `refusingSocket` stream.
+  - It has no `connectionString`, so nothing of `TASK42_DATABASE_URL` reaches it.
+  - The round 1 case now passes `refusingServer(sockets)` (`:824`) in place of its stream factory. Its expectations are unchanged.
+  - The file still requires `TASK42_DATABASE_URL` to be set (`:22-23`), as the integration runner sets it. The in-memory cases no longer read it.
+
+The seven PostgreSQL cases are unchanged.
+
+### The regression: two statements at once on a fixture pool (`:840-871`)
+
+It is in the in-memory `describe`, after the round 1 case, and needs no PostgreSQL.
+
+- On a `FixturePool` whose server refuses each startup (`refusingServer`), it starts `SELECT 1` and `SELECT 2` at once. Each outcome adds itself to `settled` when it settles.
+- It expects the second to wait for the pool's one connection (`waitingCount` 1). Then it runs `closeFixturePool` with the default 10 s step.
+- Then, at once, it expects:
+  - `settled` to be 2: neither statement is pending;
+  - `waitingCount` to be 0;
+  - no cleanup failure, and `open` to be empty.
+- Then the outcomes: 53300 for the first statement, and the pool's message for the second. The one socket was destroyed.
+
+The refusing server is enough to reproduce the finding. At the close, the first statement's connection is still starting and the second is queued, as in the reviewer's run. The harness below also runs the reviewer's own case, where the first statement is answered.
+
+### Run with and without the fix
+
+**Not run with vitest.** In round 1 the worker's permission policy denied it, and this round did not try again. On the host, both in-memory cases run with the rest of the file.
+
+**Run instead in a harness outside the repository**, at `/tmp/claude-1000/-home-loucmane-dev-blog-worktrees-blog-krr4/ad2118cc-096a-4df6-a057-3449789d9dbf/scratchpad/fixture-round2-check.mjs`.
+
+- **What it is.** It copies `cleanupStep`, `Cleanup`, `trackedClient`, `FixturePool`, `closeFixturePool`, `startupRefused`, `refusingSocket`, `refusingServer` and both in-memory cases into plain JavaScript. The code is the same except for the types. It records every expectation, not just the first one that fails.
+- **How it ran.** `/home/loucmane/.local/share/fnm/node-versions/v24.18.0/installation/bin/node <harness>`, with pg 8.22.0 and pg-pool 3.14.0 from this checkout. No network, no PostgreSQL.
+- **The answering server** is round 1's in-memory server, reused.
+
+**P2, the new case:**
+
+| Fixture pool | The case | What happened |
+| --- | --- | --- |
+| **Fixed** (this round) | Passes. | The close returned in 2 ms. Both statements had settled, nothing was waiting, there was no failure, and `open` was empty. The outcomes were 53300 and the pool's message. |
+| This round without `FixturePool.end` | Fails at `expect(settled).toBe(2)`. | When the close returned, 1 statement had settled and 1 was waiting, with no failure and `open` empty. The second failed 5,001 ms later with `timeout exceeded when trying to connect`. |
+| Fails each waiting request but leaves it in pg-pool's queue (a mutation) | Fails at `expect(refused.waitingCount).toBe(0)`. | Both had settled, but `waitingCount` stayed 1. |
+| **Base** (`9bac2bc`), given the case's sockets | Fails at `expect(settled).toBe(2)`. | The same as without `FixturePool.end`. **This is the reviewer's finding.** |
+
+**P2, the reviewer's case.** The server accepts the startup and answers. Two `SELECT 1` statements start at once, then `closeFixturePool` runs with the default step:
+
+| Fixture pool | When the close returned | Afterwards |
+| --- | --- | --- |
+| **Fixed** | After 2 ms. Both settled, nothing waiting, no failure, `open` empty. | The first was answered, and the second failed with the pool's message. The server got the startup, `Q`, then Terminate. |
+| **Base** | After 1 ms. **No failure and `open` empty, but only 1 settled, and 1 still waiting.** | The second failed at 5,001 ms with `timeout exceeded when trying to connect`. |
+
+**P2, a database that does not answer.** The first statement is never answered, and the step is 300 ms:
+
+| Fixture pool | When the close returned | Afterwards |
+| --- | --- | --- |
+| **Fixed** | After 301 ms, with one failure, `… did not finish within 300 ms.` Both settled, nothing waiting, `open` empty. | The first failed with `Connection terminated unexpectedly` when its socket was destroyed. The second failed at once with the pool's message. |
+| **Base** | After 302 ms, with the same failure. 1 settled, and 1 still waiting. | The second failed at 5,001 ms. |
+
+**P3, the round 1 case with `sslmode=require` in the database URL:**
+
+| Fixture pool | The case | What happened |
+| --- | --- | --- |
+| **Fixed** | Passes. | 53300, as with a plain URL. The URL is never read. |
+| **Base** | Fails at `expect(await outcome).toMatchObject({ code: '53300' })`. | `There was an error establishing an SSL connection`. The other four expectations held. **This is the reviewer's finding.** |
+
+- With a plain URL, both pass, as in round 1. The base fails only when the URL asks for TLS.
+- The new case also passes with `sslmode=require`.
+
+**The earlier rounds' teardown paths still hold** against this round's pool:
+
+- **A statement, then a close.** No failure, and `open` was empty. The server got the startup, `Q`, then Terminate.
+- **A stalled statement the server ends with 55P03 at 300 ms.** No failure, and `open` was empty.
+- **A statement never answered, with a 300 ms step.** One failure. The socket was destroyed, the statement failed with `Connection terminated unexpectedly`, and `open` was empty.
+- **An idle connection whose Terminate the server ignores, with a 300 ms step.** One failure. The socket was destroyed, and `open` was empty.
+- There was no uncaught exception or unhandled rejection in any run.
+
+**A harness note.** The first run stopped in the run without `FixturePool.end`.
+
+- pg-pool unrefs a waiting request's timer (`index.js:227-229`). With nothing else alive, Node exited while that request was still pending.
+- Vitest's worker stays alive, so the harness now keeps a no-op interval running.
+- The results above are from that second run.
+
+### Checks (worker, Node 24.18.0 by absolute path)
+
+| Check | Result |
+| --- | --- |
+| `prettier --check` on the test file | Passed. |
+| ESLint, `--max-warnings 0`, on the test file | Passed. |
+| `tsc --noEmit --project tsconfig.test.json` | Passed. |
+| `tsc --noEmit --project packages/web/tsconfig.json` | Passed. |
+| `git diff --check` | Passed. |
+| The harness above | As described. It is not a test of the repository. |
+
+- **Not run here: the integration file.** Its PostgreSQL cases need PostgreSQL, and vitest was not run.
+- **Expected on the host:**
+  - this file now has 9 tests, the eight plus the new one;
+  - so `pnpm test:content:integration` should count 145, if nothing else changed;
+  - the new case takes milliseconds and never connects to PostgreSQL.
+- No full suite was run.
+
+## 2026-12-07 — coordinator host verification of fix round 2
+
+- **`health-probes.integration.test.ts`:** 9/9 on PostgreSQL 18, twice in a row, at load about 7–9.
+- **Host gates, Node 24.18.0:** static passed; contract passed 29; unit with coverage passed 3,169; `pnpm test:content:integration` passed 145/145.

@@ -246,33 +246,52 @@ function trackedClient(open: Set<Client>) {
  * holding locks, and reading pg_locks and pg_stat_activity. PostgreSQL bounds each statement
  * (`fixtureLimits`). The pool keeps each connection it makes, from before its startup, until that
  * connection closes (`trackedClient`), so `closeFixturePool` can wait for every one to close, and
- * destroy any that does not.
+ * destroy any that does not. Ending the pool fails each request still waiting for its connection.
  */
 class FixturePool extends Pool {
   /** The connections the pool made that have not closed yet. */
   readonly open: Set<Client>
 
   /**
-   * `role` names the pool in cleanup failures. Its sessions carry `applicationName`. `stream`
-   * makes each connection's socket, for a case that runs without PostgreSQL.
+   * `role` names the pool in cleanup failures. Its sessions carry `applicationName`. It connects
+   * to the test's database, or to `connection`, for a case that runs without PostgreSQL.
    */
   constructor(
     readonly role: string,
     readonly applicationName: string,
-    stream?: ClientConfig['stream'],
+    connection: ClientConfig = { connectionString: databaseUrl },
   ) {
     const open = new Set<Client>()
     super({
+      ...connection,
       application_name: applicationName,
       Client: trackedClient(open),
-      connectionString: databaseUrl,
       connectionTimeoutMillis: fixtureLimits.connectMs,
       lock_timeout: fixtureLimits.lockMs,
       max: 1,
       statement_timeout: fixtureLimits.statementMs,
-      stream,
     })
     this.open = open
+  }
+
+  /**
+   * Ends the pool, and fails each request still waiting for its connection, a statement's or a
+   * checkout's. Once a pool is ending, pg-pool hands its connection to none of them, and fails
+   * each only when `connectMs` has passed since it asked (pg-pool 3.14.0, `index.js:133-145` and
+   * `:211-231`), which may be after the teardown has returned.
+   */
+  override end(): Promise<void>
+  override end(callback: () => void): void
+  override end(callback?: () => void): Promise<void> | void {
+    const ended = callback ? super.end(callback) : super.end()
+    // pg-pool's queue of those requests (`index.js:105`), which its types leave out.
+    const queued = this as unknown as { _pendingQueue: { callback: (error: Error) => void }[] }
+    for (const request of queued._pendingQueue.splice(0)) {
+      request.callback(
+        new Error(`The ${this.role} pool ended while this request waited for its connection.`),
+      )
+    }
+    return ended
   }
 
   /** Resolves once every connection the pool made has closed. */
@@ -284,13 +303,15 @@ class FixturePool extends Pool {
 }
 
 /**
- * Closes a fixture pool. It ends the pool, then waits for each connection the pool made to
- * close: pg's `end()` returns once no client is handed out, before the idle connections have
- * closed. PostgreSQL closes a connection only once its session has exited, so that session is
- * then gone from pg_stat_activity. A statement of the pool that stalls ends at the fixture's
- * limits, within the step. If the step still does not finish, as on a database that no longer
- * answers, every connection still open is destroyed, which fails the statements running on it.
- * Either way, no connection of the pool is open once this returns.
+ * Closes a fixture pool. It ends the pool, which fails each request still waiting for the pool's
+ * connection (`FixturePool.end`), then waits for each connection the pool made to close: pg's
+ * `end()` returns once no client is handed out, before the idle connections have closed.
+ * PostgreSQL closes a connection only once its session has exited, so that session is then gone
+ * from pg_stat_activity. A statement of the pool that stalls ends at the fixture's limits, within
+ * the step. If the step still does not finish, as on a database that no longer answers, every
+ * connection still open is destroyed, which fails the statements running on it. Either way, no
+ * connection of the pool is open, and no statement or checkout of it is pending, once this
+ * returns.
  */
 async function closeFixturePool(fixture: FixturePool, cleanup: Cleanup): Promise<void> {
   const label = `the ${fixture.role} pool`
@@ -776,14 +797,31 @@ function refusingSocket(): Duplex {
   })
 }
 
-describe('a fixture pool whose server refuses its startup and keeps the socket open', () => {
-  it('counts the connection from before its startup, destroys its socket once the startup fails, and closes with nothing left open', async () => {
-    const sockets: Duplex[] = []
-    const refused = new FixturePool('refused', 'refused', () => {
+/**
+ * A plain connection for a fixture pool: each socket is a `refusingSocket`, kept in `sockets`. It
+ * has no TLS and none of the test database's settings: with `sslmode` in `TASK42_DATABASE_URL`,
+ * pg would ask the socket for TLS first, and take its answer for a failed negotiation (pg 8.22.0,
+ * `lib/connection.js:78-89`).
+ */
+function refusingServer(sockets: Duplex[]): ClientConfig {
+  return {
+    database: 'refused',
+    host: 'localhost',
+    port: 5432,
+    ssl: false,
+    stream: () => {
       const socket = refusingSocket()
       sockets.push(socket)
       return socket
-    })
+    },
+    user: 'refused',
+  }
+}
+
+describe('a fixture pool whose server refuses its startup and keeps the socket open', () => {
+  it('counts the connection from before its startup, destroys its socket once the startup fails, and closes with nothing left open', async () => {
+    const sockets: Duplex[] = []
+    const refused = new FixturePool('refused', 'refused', refusingServer(sockets))
     const outcome = refused.query('SELECT 1').then(
       () => 'answered',
       (error: unknown) => error,
@@ -796,6 +834,39 @@ describe('a fixture pool whose server refuses its startup and keeps the socket o
     // Nothing reported and nothing left open: the socket was destroyed, not left to the peer.
     expect(cleanup.failures).toEqual([])
     expect(refused.open.size).toBe(0)
+    expect(sockets.map((socket) => socket.destroyed)).toEqual([true])
+  }, 60_000)
+
+  it('fails a statement still waiting for the one connection once the pool ends, so the close returns with both statements settled', async () => {
+    const sockets: Duplex[] = []
+    const refused = new FixturePool('refused', 'refused', refusingServer(sockets))
+    let settled = 0
+    // Two at once: the first takes the pool's one connection, and the second waits for it.
+    const outcomes = ['SELECT 1', 'SELECT 2'].map((text) =>
+      refused
+        .query(text)
+        .then(
+          () => 'answered',
+          (error: unknown) => error,
+        )
+        .finally(() => {
+          settled += 1
+        }),
+    )
+    expect(refused.waitingCount).toBe(1)
+    const cleanup = new Cleanup()
+    await closeFixturePool(refused, cleanup)
+    // Checked at once: neither statement is pending, and no request waits for a connection.
+    expect(settled).toBe(2)
+    expect(refused.waitingCount).toBe(0)
+    expect(cleanup.failures).toEqual([])
+    expect(refused.open.size).toBe(0)
+    expect(await Promise.all(outcomes)).toEqual([
+      expect.objectContaining({ code: '53300' }),
+      expect.objectContaining({
+        message: 'The refused pool ended while this request waited for its connection.',
+      }),
+    ])
     expect(sockets.map((socket) => socket.destroyed)).toEqual([true])
   }, 60_000)
 })
