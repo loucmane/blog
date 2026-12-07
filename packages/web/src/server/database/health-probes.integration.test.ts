@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { Duplex } from 'node:stream'
 
-import { Client, Pool, type PoolClient } from 'pg'
+import { Client, type ClientConfig, Pool, type PoolClient } from 'pg'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -212,37 +213,69 @@ async function dropSchema(schema: string, cleanup: Cleanup): Promise<void> {
 }
 
 /**
+ * pg's Client, for a fixture pool to make its connections with (pg-pool 3.14.0, `index.js:95` and
+ * `:241`). `open` holds the client from the moment the pool makes it, before its startup, until
+ * its socket closes. When the startup fails, the socket is destroyed: pg and pg-pool clear their
+ * connection timers and drop the client, but leave its socket open until the server closes it
+ * (pg 8.22.0, `lib/client.js:395-406`; pg-pool, `index.js:266-284`).
+ */
+function trackedClient(open: Set<Client>) {
+  return class TrackedClient extends Client {
+    constructor(config?: string | ClientConfig) {
+      super(config)
+      open.add(this)
+      this.once('end', () => open.delete(this))
+    }
+
+    // pg-pool connects each client with a callback (`index.js:266`). The promise form, which it
+    // does not use, is left as pg has it.
+    override connect(): Promise<Client>
+    override connect(callback: (error: Error | null) => void): void
+    override connect(callback?: (error: Error | null) => void): Promise<Client> | void {
+      if (!callback) return super.connect()
+      super.connect((error: Error | null) => {
+        if (error) this.connection.stream.destroy()
+        callback(error)
+      })
+    }
+  }
+}
+
+/**
  * A pool of one connection for the test's own statements, not the app's: creating schemas,
  * holding locks, and reading pg_locks and pg_stat_activity. PostgreSQL bounds each statement
- * (`fixtureLimits`). The pool keeps each connection it opened until that connection closes, so
- * `closeFixturePool` can wait for every one to close, and destroy any that does not.
+ * (`fixtureLimits`). The pool keeps each connection it makes, from before its startup, until that
+ * connection closes (`trackedClient`), so `closeFixturePool` can wait for every one to close, and
+ * destroy any that does not.
  */
 class FixturePool extends Pool {
-  /** The connections the pool opened that have not closed yet. */
-  readonly open = new Set<Client>()
+  /** The connections the pool made that have not closed yet. */
+  readonly open: Set<Client>
 
-  /** `role` names the pool in cleanup failures. Its sessions carry `applicationName`. */
+  /**
+   * `role` names the pool in cleanup failures. Its sessions carry `applicationName`. `stream`
+   * makes each connection's socket, for a case that runs without PostgreSQL.
+   */
   constructor(
     readonly role: string,
     readonly applicationName: string,
+    stream?: ClientConfig['stream'],
   ) {
+    const open = new Set<Client>()
     super({
       application_name: applicationName,
+      Client: trackedClient(open),
       connectionString: databaseUrl,
       connectionTimeoutMillis: fixtureLimits.connectMs,
       lock_timeout: fixtureLimits.lockMs,
       max: 1,
       statement_timeout: fixtureLimits.statementMs,
+      stream,
     })
-    this.on('connect', (client) => {
-      // pg's Pool makes each client with pg's Client, whose socket `closeFixturePool` destroys.
-      if (!(client instanceof Client)) return
-      this.open.add(client)
-      client.on('end', () => this.open.delete(client))
-    })
+    this.open = open
   }
 
-  /** Resolves once every connection the pool opened has closed. */
+  /** Resolves once every connection the pool made has closed. */
   async closed(): Promise<void> {
     await Promise.all(
       [...this.open].map((client) => new Promise((resolve) => client.once('end', resolve))),
@@ -251,7 +284,7 @@ class FixturePool extends Pool {
 }
 
 /**
- * Closes a fixture pool. It ends the pool, then waits for each connection the pool opened to
+ * Closes a fixture pool. It ends the pool, then waits for each connection the pool made to
  * close: pg's `end()` returns once no client is handed out, before the idle connections have
  * closed. PostgreSQL closes a connection only once its session has exited, so that session is
  * then gone from pg_stat_activity. A statement of the pool that stalls ends at the fixture's
@@ -709,4 +742,60 @@ describe('the database and job-queue health probes on PostgreSQL, with articles 
       })
     }, 60_000)
   })
+})
+
+/**
+ * PostgreSQL's answer to a startup when it has no connection to spare (53300). PostgreSQL then
+ * closes the socket. A peer that does not leaves it open.
+ */
+const startupRefused = (() => {
+  const fields = Buffer.from('SFATAL\0VFATAL\0C53300\0Msorry, too many clients already\0\0')
+  const header = Buffer.alloc(5)
+  header.write('E')
+  header.writeInt32BE(4 + fields.length, 1)
+  return Buffer.concat([header, fields])
+})()
+
+/**
+ * An in-memory socket for a fixture pool's `stream`. Its server answers the startup with
+ * `startupRefused`, then never closes it. It has what pg's Connection uses of a socket before the
+ * startup (pg 8.22.0, `lib/connection.js:39-64`).
+ */
+function refusingSocket(): Duplex {
+  const socket = new Duplex({
+    read() {},
+    write(_chunk, _encoding, done) {
+      // pg writes only its startup message, which a socket answers on a later turn.
+      setImmediate(() => socket.push(startupRefused))
+      done()
+    },
+  })
+  return Object.assign(socket, {
+    connect: () => process.nextTick(() => socket.emit('connect')),
+    setNoDelay: () => socket,
+  })
+}
+
+describe('a fixture pool whose server refuses its startup and keeps the socket open', () => {
+  it('counts the connection from before its startup, destroys its socket once the startup fails, and closes with nothing left open', async () => {
+    const sockets: Duplex[] = []
+    const refused = new FixturePool('refused', 'refused', () => {
+      const socket = refusingSocket()
+      sockets.push(socket)
+      return socket
+    })
+    const outcome = refused.query('SELECT 1').then(
+      () => 'answered',
+      (error: unknown) => error,
+    )
+    // The pool made the connection at once, and its startup has not finished.
+    expect(refused.open.size).toBe(1)
+    expect(await outcome).toMatchObject({ code: '53300' })
+    const cleanup = new Cleanup()
+    await closeFixturePool(refused, cleanup)
+    // Nothing reported and nothing left open: the socket was destroyed, not left to the peer.
+    expect(cleanup.failures).toEqual([])
+    expect(refused.open.size).toBe(0)
+    expect(sockets.map((socket) => socket.destroyed)).toEqual([true])
+  }, 60_000)
 })

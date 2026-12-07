@@ -20,7 +20,7 @@ bead: blog-krr4
 - No production code changed, and no commit, push or PR was made.
 - `git status` also lists untracked entries such as `.bashrc`, `.mcp.json` and some under `.claude/`. They are the sandbox's mount points, as in earlier lanes, and were left alone.
 
-Line numbers below are those of the test file after this change.
+Line numbers below, up to the coordinator host check, are those of the test file at `1925703`. Fix round 1, at the end, changes how the fixture pools track their connections; its line numbers are those after that round.
 
 ## The fix
 
@@ -207,3 +207,123 @@ PostgreSQL could not be run here. The rows marked *checked in memory* were run a
 
 - **`health-probes.integration.test.ts`:** 7/7 on the Compose PostgreSQL 18, twice in a row, at load about 5 (27 s each). That is the five earlier cases plus the two new teardown checks.
 - The full host gates follow after the HQ host hold (02:56 to about 05:20).
+
+## 2026-12-07 — Fix round 1
+
+**The finding** (review blog-tpi2, `/home/loucmane/scratch/blog-krr4/review-r1.md`, HOLD on one P2):
+
+- `FixturePool` added a connection to `open` only on pg-pool's `connect` event. That event fires only after a successful startup (pg-pool 3.14.0, `index.js:336-338`, reached from `_afterConnect`).
+- PostgreSQL may refuse a startup with an ErrorResponse, such as 53300, too many connections. Then:
+  - pg 8.22.0 clears its connection timer and calls back with the error (`lib/client.js:395-406`, from `:421-424`);
+  - pg-pool clears its own timer, takes the client off its list and fails the request (`index.js:266-284`);
+  - neither ends nor destroys the socket.
+- PostgreSQL itself closes the socket after a FATAL error. A peer that never does left the socket open, and `closeFixturePool` found nothing to wait for, so it reported success.
+
+**Scope.**
+
+- The first check passed: `pwd` is this worktree, and `git log -1 --format=%h` is `1925703`.
+- Only the two admitted files changed: the test file and this worklog.
+- No commit or push.
+
+### The change
+
+- **Each connection is tracked from the moment the pool makes it** (`trackedClient`, `:215-242`).
+  - pg-pool makes each connection with `options.Client` when one is given (`index.js:95`, `:241`). `FixturePool` passes `trackedClient(open)` (`:267`).
+  - The client's constructor adds it to `open` (`:224-228`), before pg-pool calls `connect`.
+  - It leaves `open` on its `end` event, as before. pg emits that event once the socket has closed.
+  - pg-pool's `connect` event and the `instanceof Client` guard are no longer used.
+- **A startup that fails destroys its socket** (`:230-240`).
+  - pg-pool connects each client with a callback (`index.js:266`).
+  - The override wraps that callback: on an error, it destroys `connection.stream`, then passes the error to pg-pool.
+  - Destroying a socket that is already closed does nothing, for example after ECONNREFUSED or a connection timeout.
+  - The promise form of `connect`, which pg-pool does not use, is left as pg has it.
+- **The teardown counts those connections.** `open` now holds every connection from creation until its socket closes. So:
+  - `closed()` (`:278-283`) waits for a connection whose startup failed;
+  - the fallback in `closeFixturePool` (`:303`) destroys a connection still starting up;
+  - `closeFixturePool`, `Cleanup` and `dropSchema` themselves are unchanged.
+- **`FixturePool` takes an optional `stream`** (`:255-263`, passed on at `:273`).
+  - It is pg's own option, which makes each connection's socket. Only the new case uses it.
+  - `open` is now set after `super()` (`:253`, `:264`, `:275`), because the client class needs the set first.
+- **Doc comments** at `:244-250`, `:252`, `:278` and `:287` now say "made" where they said "opened".
+
+The seven existing cases are unchanged. `stallOnArticles` still asserts that `open.size` is 1 after the pool's first statement (`:523`).
+
+### The regression: a startup refused, with no transport close (`:747-801`)
+
+The case has its own `describe`, after the PostgreSQL one. It needs no database, schema, app pool or `beforeEach`.
+
+- **`startupRefused`** (`:747-757`) is PostgreSQL's ErrorResponse for a refused startup: FATAL, 53300, `sorry, too many clients already`.
+- **`refusingSocket`** (`:759-777`) is an in-memory `Duplex` for the pool's `stream`.
+  - It answers pg's startup message with `startupRefused` on a later turn, as a socket would.
+  - It never closes.
+  - It has the two socket methods that pg's Connection calls before the startup, `connect` and `setNoDelay` (`lib/connection.js:39-64`).
+- **The case** (`:779-801`) runs `SELECT 1` on a `FixturePool` whose sockets refuse. Then it expects:
+  - `open.size` to be 1 at once, before the startup has finished;
+  - the query to fail with 53300;
+  - `closeFixturePool`, with the default 10 s step, to report no failure;
+  - `open` to be empty;
+  - the one socket to be destroyed.
+
+### Run with and without the fix
+
+**Not run with vitest.**
+
+- The worker's permission policy denied `vitest run` on this file, with `TASK42_CONTENT_INTEGRATION=1` and a placeholder `TASK42_DATABASE_URL`.
+- I did not look for another way to run it.
+- On the host, the case runs with the rest of the file.
+
+**Run instead in a harness outside the repository**, as the brief allows for an in-memory check:
+
+- **Where it is.** The policy also denied writing to `/work/blog-krr4`, so the harness is in this session's scratchpad: `/tmp/claude-1000/-home-loucmane-dev-blog-worktrees-blog-krr4/3ab34581-79d5-4167-b366-2e313e0a713a/scratchpad/fixture-startup-refused-check.mjs`.
+- **What it is.**
+  - It copies `cleanupStep`, `Cleanup`, `trackedClient`, `FixturePool`, `closeFixturePool`, `startupRefused`, `refusingSocket` and the case into plain JavaScript. The code is the same except for the types.
+  - It records each of the case's five expectations, rather than stopping at the first that fails.
+- **How it ran.** `/home/loucmane/.local/share/fnm/node-versions/v24.18.0/installation/bin/node <harness>`, with pg 8.22.0 and pg-pool 3.14.0 from this checkout. No network, no PostgreSQL.
+
+The case, run against four fixture pools:
+
+| Fixture pool | The case | What happened |
+| --- | --- | --- |
+| **Fixed** (this round) | Passes. | `open` was 1 at once, and the query failed with 53300. The socket was already destroyed when the query failed. No cleanup failure, and `open` empty. |
+| **Round 0** (`1925703`), given the same `stream` | Fails at the first expectation, `open.size` 1: it was 0. The socket expectation fails too. | 53300, `totalCount` 0 and `open` 0. **No cleanup failure, and the socket still open.** This is the reviewer's finding. |
+| Tracked from creation, but not destroyed | Fails at "no cleanup failure". | `Cleanup: closing the refused pool did not finish within 10000 ms.` The fallback then destroyed the socket. |
+| Destroyed, but tracked on the `connect` event | Fails at `open.size` 1: it was 0. | The socket was destroyed, and nothing was reported. |
+
+**The earlier round's teardown paths still hold.** The harness reran them against the fixed pool, on an in-memory server that accepts the startup. They behave as in round 0:
+
+- **A statement, then a close.** `open` was 1, then 0. No failure. The server got the startup, `Q`, then Terminate.
+- **A stalled statement the server ends with 55P03 at 300 ms.** No failure, and `open` empty.
+- **A statement never answered, with a 300 ms step.** One failure. The socket was destroyed, the statement failed with `Connection terminated unexpectedly`, and `open` was empty.
+- **An idle connection whose Terminate the server ignores, with a 300 ms step.** One failure. The socket was destroyed, and `open` was empty.
+- There was no uncaught exception or unhandled rejection in any run.
+
+**A harness bug, fixed before these results.** The first run stopped silently in the working-server paths.
+
+- My copy of the stand-in server had dropped the `ref` and `unref` stubs.
+- pg-pool calls `ref` when it hands out an idle client again (`index.js:161`).
+- With the stubs restored, the harness ran as above.
+- The new case's socket does not need them: its connection never becomes idle.
+
+### Checks (worker, Node 24.18.0 by absolute path)
+
+| Check | Result |
+| --- | --- |
+| `prettier --check` on the test file | Passed. |
+| ESLint, `--max-warnings 0`, on the test file | Passed. |
+| `tsc --noEmit --project tsconfig.test.json` | Passed. |
+| `tsc --noEmit --project packages/web/tsconfig.json` | Passed. |
+| `git diff --check` | Passed. |
+| The harness above | As described. It is not a test of the repository. |
+
+- **Not run here: the integration file.** Its seven cases need PostgreSQL, and vitest was denied.
+- **Expected on the host:**
+  - this file now has 8 tests, the seven plus the new one;
+  - so `pnpm test:content:integration` should count 144, if nothing else changed;
+  - the new case takes milliseconds and never connects to PostgreSQL.
+- No full suite was run.
+
+## 2026-12-07 — coordinator host verification of fix round 1
+
+- **`health-probes.integration.test.ts`:** 8/8 on PostgreSQL 18, twice in a row, at load about 6 (27 s each).
+- **Host gates, Node 24.18.0:** static passed; contract passed 29; unit with coverage passed 3,169; `pnpm test:content:integration` passed 144/144.
+- **The regression** (worker's harness, kept outside the repo): it passes with this round's fix. It fails on 1925703 and on both partial fixes.
