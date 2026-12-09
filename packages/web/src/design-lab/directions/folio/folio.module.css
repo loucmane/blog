@@ -1,0 +1,805 @@
+/*
+ * Folio, ported from the August design lab (design-lab.css and folio.tsx at f8d9f62). Every rule is
+ * scoped to this module, so Folio's styles load only with the design lab and never reach reader
+ * routes or the normal owner pages.
+ */
+
+.folio {
+  --folio-cobalt: #244edb;
+  --folio-danger: #b42318;
+  --folio-ground: #eef1ef;
+  --folio-ink: #131619;
+  --folio-line: rgb(19 22 25 / 15%);
+  --folio-muted: #4d5761;
+  --folio-paper: #fffefa;
+  --folio-reader-ground: #f2f3f1;
+  --folio-serif: 'Iowan Old Style', Baskerville, Georgia, serif;
+  --folio-narrow: 'Arial Narrow', 'Helvetica Neue', Arial, sans-serif;
+  --folio-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+
+  min-height: calc(100vh - 4.75rem);
+  overflow: hidden;
+  border-radius: 1.5rem;
+  color: var(--folio-ink);
+  color-scheme: light;
+  background: var(--folio-ground);
+  font-family:
+    Inter,
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    sans-serif;
+}
+
+.folio h2,
+.folio h3 {
+  font-family: var(--folio-narrow);
+  font-weight: 600;
+}
+
+.mono {
+  font-family: var(--folio-mono);
+  font-size: 0.58rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.muted {
+  color: var(--folio-muted);
+}
+
+.pill,
+.primary,
+.danger {
+  display: inline-flex;
+  min-height: 2.8rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0 1.1rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-align: center;
+  text-decoration: none;
+}
+
+.pill {
+  background: transparent;
+}
+
+.primary {
+  border-color: var(--folio-cobalt);
+  color: white;
+  background: var(--folio-cobalt);
+}
+
+.danger {
+  border-color: var(--folio-danger);
+  color: white;
+  background: var(--folio-danger);
+}
+
+.pill:disabled,
+.primary:disabled,
+.danger:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.folio :is(a, button, summary, input, textarea):focus-visible {
+  outline: 2px solid var(--folio-cobalt);
+  outline-offset: 3px;
+}
+
+.fit {
+  width: fit-content;
+}
+
+.coverImage {
+  object-fit: cover;
+}
+
+/* Desk */
+
+.header {
+  display: grid;
+  min-height: 5rem;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 1rem;
+  padding: 0 1.5rem;
+  border-bottom: 1px solid var(--folio-line);
+}
+
+.brand strong {
+  display: block;
+  font-size: 1.125rem;
+}
+
+.brand span {
+  font-size: 0.65rem;
+}
+
+.viewNav {
+  display: none;
+  gap: 2rem;
+  font-size: 0.75rem;
+}
+
+.viewNav button {
+  min-height: 2.75rem;
+  padding: 0 0.25rem;
+}
+
+.viewNav [aria-current='page'] {
+  font-weight: 700;
+}
+
+.headerStatus {
+  justify-self: end;
+  font-size: 0.75rem;
+  text-align: right;
+}
+
+.deskGrid {
+  display: grid;
+  gap: 1.5rem;
+  padding: 1.25rem;
+}
+
+.intro {
+  display: flex;
+  min-height: 24rem;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 2rem;
+  padding: 2rem 0;
+}
+
+.deskTitle {
+  margin-top: 2rem;
+  font-size: clamp(3rem, 4vw, 6.5rem);
+  letter-spacing: -0.075em;
+  line-height: 0.82;
+  overflow-wrap: anywhere;
+}
+
+.deskTitle em {
+  font-weight: 400;
+}
+
+.deskCard {
+  display: grid;
+  overflow: hidden;
+  border-radius: 2rem;
+  background: white;
+  box-shadow: 0 35px 90px rgb(20 30 30 / 12%);
+}
+
+.strip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.25rem 0;
+  color: white;
+  background: var(--folio-cobalt);
+  font-size: 0.6rem;
+  font-weight: 700;
+  writing-mode: vertical-rl;
+}
+
+.cardImage {
+  position: relative;
+  min-height: 20rem;
+  overflow: hidden;
+  background: #dfe4e6;
+}
+
+.cardCopy {
+  display: flex;
+  min-height: 20rem;
+  flex-direction: column;
+  padding: 2rem;
+}
+
+.cardTitle {
+  margin-top: auto;
+  font-size: 3rem;
+  letter-spacing: -0.06em;
+  line-height: 0.9;
+  overflow-wrap: anywhere;
+}
+
+.cardMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin: 1.5rem 0;
+  font-size: 0.65rem;
+}
+
+.release {
+  display: none;
+  padding: 1.5rem;
+  border: 1px solid rgb(0 0 0 / 10%);
+  border-radius: 2rem;
+  background: rgb(255 255 255 / 55%);
+}
+
+.releaseTime {
+  display: block;
+  margin-top: 3rem;
+  font-size: 3rem;
+  line-height: 1;
+}
+
+.releaseDay {
+  display: block;
+  margin-top: 0.5rem;
+  font-size: 0.75rem;
+}
+
+.releaseNote {
+  margin-top: 4rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid rgb(0 0 0 / 10%);
+  font-size: 0.875rem;
+}
+
+/* Write */
+
+.writeHeader {
+  display: grid;
+  min-height: 5rem;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.75rem 1.25rem;
+  border-bottom: 1px solid var(--folio-line);
+}
+
+.headerText {
+  min-width: 0;
+}
+
+.headerTitle {
+  display: block;
+  overflow: hidden;
+  font-size: 0.875rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.saveState {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 0.65rem;
+}
+
+.headerActions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.headerPreview {
+  display: none;
+}
+
+.writeGrid {
+  display: grid;
+  gap: 1.5rem;
+  padding: 1rem;
+}
+
+.outline {
+  display: none;
+  padding: 1.5rem 0;
+}
+
+.outlineList {
+  display: grid;
+  gap: 1.5rem;
+  margin-top: 2rem;
+  font-size: 0.75rem;
+}
+
+.outlineCurrent {
+  color: var(--folio-cobalt);
+  font-weight: 700;
+}
+
+.revisionBlock {
+  margin-top: 5rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--folio-line);
+}
+
+.revisionNumber {
+  display: block;
+  font-size: 3rem;
+  font-weight: 400;
+}
+
+.paper {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4rem clamp(1rem, 5vw, 5rem) 4rem calc(1.75rem + clamp(1rem, 4vw, 4.25rem));
+  border-radius: 2rem;
+  background: var(--folio-paper);
+  box-shadow: 0 35px 90px rgb(20 30 30 / 12%);
+}
+
+.paper::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 1.75rem;
+  background: var(--folio-cobalt);
+  content: '';
+}
+
+.paperMeta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 2.5rem;
+  font-size: 0.6rem;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.titleField,
+.summaryField {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  resize: none;
+}
+
+.titleField {
+  min-height: 7rem;
+  font-family: var(--folio-narrow);
+  font-size: clamp(2.75rem, 6vw, 6.5rem);
+  font-weight: 650;
+  letter-spacing: -0.075em;
+  line-height: 0.82;
+}
+
+.summaryField {
+  min-height: 5rem;
+  margin-top: 2rem;
+  font-family: var(--folio-serif);
+  font-size: clamp(1.35rem, 2.5vw, 2.25rem);
+  line-height: 1.18;
+}
+
+.titleField:focus,
+.summaryField:focus {
+  box-shadow: 0 3px 0 -2px var(--folio-cobalt);
+}
+
+.titleField::placeholder,
+.summaryField::placeholder {
+  color: var(--folio-muted);
+}
+
+.leadImage {
+  position: relative;
+  margin-top: 2.5rem;
+  overflow: hidden;
+  background: #dfe4e6;
+  aspect-ratio: 16 / 10;
+}
+
+.placeholderNote {
+  position: absolute;
+  bottom: 0.75rem;
+  left: 0.75rem;
+  padding: 0.35rem 0.7rem;
+  border-radius: 999px;
+  color: var(--folio-ink);
+  background: rgb(255 255 255 / 88%);
+  font-size: 0.65rem;
+  font-weight: 700;
+}
+
+.imageNote {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 0.75rem;
+  font-size: 0.65rem;
+}
+
+.imageNote a {
+  display: inline-flex;
+  min-height: 1.5rem;
+  align-items: center;
+  text-decoration: underline;
+}
+
+.body {
+  margin-top: 2.5rem;
+}
+
+.side {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: 1.5rem;
+}
+
+.media {
+  scroll-margin-top: 1rem;
+}
+
+.publication {
+  padding: 1.5rem;
+  border: 1px solid rgb(0 0 0 / 10%);
+  border-radius: 2rem;
+  background: rgb(255 255 255 / 65%);
+  scroll-margin-top: 1rem;
+}
+
+.panelHead {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.panelTitle {
+  margin-top: 2.5rem;
+  font-size: 2.25rem;
+  letter-spacing: -0.055em;
+  line-height: 0.92;
+}
+
+.panelText {
+  margin-top: 1rem;
+  font-size: 0.875rem;
+}
+
+.readiness {
+  margin-top: 1.5rem;
+  border-top: 1px solid var(--folio-line);
+  font-size: 0.75rem;
+}
+
+.readiness li {
+  display: flex;
+  min-height: 3rem;
+  align-items: center;
+  gap: 0.75rem;
+  border-bottom: 1px solid var(--folio-line);
+}
+
+.checkState {
+  margin-left: auto;
+  font-size: 0.65rem;
+  letter-spacing: 0.05em;
+  text-align: right;
+  text-transform: uppercase;
+}
+
+.dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  flex-shrink: 0;
+  border-radius: 999px;
+}
+
+.dotReady {
+  background: #0f9d6e;
+}
+
+.dotPending {
+  background: #c27c0e;
+}
+
+.dotLive {
+  background: #0f9d6e;
+}
+
+.dotScheduled {
+  background: #4f46e5;
+}
+
+.dotPrivate {
+  background: #c27c0e;
+}
+
+.panelActions {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1.5rem;
+}
+
+.notice {
+  display: grid;
+  gap: 0.75rem;
+  margin-bottom: 1.5rem;
+  padding: 1rem;
+  border: 2px solid var(--folio-cobalt);
+  border-radius: 1.25rem;
+  background: white;
+}
+
+.notice h2 {
+  font-size: 1.25rem;
+}
+
+.noticeActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.field {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.field input,
+.field textarea {
+  min-height: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid rgb(19 22 25 / 35%);
+  border-radius: 0.9rem;
+  color: var(--folio-ink);
+  background: white;
+  font-weight: 400;
+}
+
+.field textarea {
+  min-height: 6rem;
+}
+
+.hint {
+  font-size: 0.7rem;
+}
+
+.confirm {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1rem;
+  border: 1px solid rgb(180 35 24 / 45%);
+  border-radius: 1.25rem;
+  background: rgb(180 35 24 / 5%);
+}
+
+.drawer {
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--folio-line);
+}
+
+.drawer > summary {
+  display: flex;
+  min-height: 2.75rem;
+  align-items: center;
+  cursor: pointer;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.drawerBody {
+  display: grid;
+  gap: 1rem;
+  margin-top: 0.75rem;
+}
+
+.revisions {
+  display: grid;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+}
+
+.revisions li {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.75rem;
+  border-radius: 1rem;
+  background: rgb(255 255 255 / 75%);
+}
+
+/* Reader */
+
+.reader {
+  padding-bottom: 6rem;
+  background: var(--folio-reader-ground);
+}
+
+.readerHeader {
+  display: flex;
+  min-height: 5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.75rem 1.5rem;
+  border-bottom: 1px solid var(--folio-line);
+}
+
+.readerHeader strong {
+  font-size: 1.25rem;
+}
+
+.readerState {
+  display: flex;
+  width: min(42rem, calc(100% - 2rem));
+  align-items: center;
+  gap: 0.75rem;
+  margin: 1.25rem auto 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid rgb(0 0 0 / 10%);
+  border-radius: 1.25rem;
+  color: #1e293b;
+  background: rgb(255 255 255 / 85%);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 8%);
+  font-size: 0.75rem;
+}
+
+.readerArticle {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 4rem 1.5rem;
+}
+
+.readerHead {
+  max-width: 56rem;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.readerTitle {
+  margin-top: 2rem;
+  font-size: clamp(3rem, 8vw, 8.5rem);
+  letter-spacing: -0.08em;
+  line-height: 0.82;
+  overflow-wrap: anywhere;
+}
+
+.readerDek {
+  max-width: 42rem;
+  margin: 2.5rem auto 0;
+  color: #475569;
+  font-family: var(--folio-serif);
+  font-size: 1.5rem;
+}
+
+.readerImage {
+  position: relative;
+  margin-top: 4rem;
+  overflow: hidden;
+  border-radius: 2rem;
+  background: #dfe4e6;
+  aspect-ratio: 16 / 10;
+}
+
+.readerCaption {
+  margin-top: 0.75rem;
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.readerCopy {
+  max-width: 44rem;
+  margin: 5rem auto 0;
+}
+
+.readerCopy :global(.prose) {
+  --tw-prose-body: var(--folio-ink);
+  --tw-prose-headings: var(--folio-ink);
+  --tw-prose-links: var(--folio-cobalt);
+  --tw-prose-bold: var(--folio-ink);
+  --tw-prose-quotes: var(--folio-ink);
+  --tw-prose-quote-borders: var(--folio-cobalt);
+  --tw-prose-captions: var(--folio-muted);
+  --tw-prose-bullets: var(--folio-muted);
+  --tw-prose-counters: var(--folio-muted);
+  --tw-prose-invert-body: var(--folio-ink);
+  --tw-prose-invert-headings: var(--folio-ink);
+  --tw-prose-invert-links: var(--folio-cobalt);
+  --tw-prose-invert-bold: var(--folio-ink);
+  --tw-prose-invert-quotes: var(--folio-ink);
+  --tw-prose-invert-quote-borders: var(--folio-cobalt);
+  --tw-prose-invert-captions: var(--folio-muted);
+  --tw-prose-invert-bullets: var(--folio-muted);
+  --tw-prose-invert-counters: var(--folio-muted);
+
+  color: var(--folio-ink);
+  font-family: var(--folio-serif);
+  font-size: 1.45rem;
+  line-height: 1.75;
+}
+
+.readerCopy :global(.prose) blockquote {
+  padding-left: 2rem;
+  border-left: 3px solid var(--folio-cobalt);
+  font-size: 1.8rem;
+  font-style: italic;
+}
+
+.floating {
+  position: fixed;
+  z-index: 40;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  min-height: 3rem;
+  padding: 0 1.2rem;
+  border: 1px solid rgb(15 23 42 / 20%);
+  border-radius: 999px;
+  color: var(--folio-ink);
+  background: rgb(255 255 255 / 92%);
+  box-shadow: 0 18px 50px rgb(0 0 0 / 17%);
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+@media (min-width: 40rem) {
+  .headerPreview {
+    display: inline-flex;
+  }
+}
+
+@media (min-width: 48rem) {
+  .deskCard {
+    grid-template-columns: 2.5rem 1.1fr 1fr;
+  }
+
+  .cardImage,
+  .cardCopy {
+    min-height: 26rem;
+  }
+}
+
+@media (min-width: 64rem) {
+  .header {
+    grid-template-columns: 1fr auto 1fr;
+  }
+
+  .viewNav {
+    display: flex;
+  }
+
+  .deskGrid {
+    grid-template-columns: minmax(12rem, 0.65fr) minmax(0, 2fr) minmax(12rem, 0.65fr);
+    padding: 2rem;
+  }
+
+  .release {
+    display: block;
+  }
+
+  .writeGrid {
+    grid-template-columns: 11rem minmax(0, 1fr) 19rem;
+    padding: 2rem;
+  }
+
+  .outline {
+    display: block;
+  }
+}
+
+@media (max-width: 47.99rem) {
+  .titleField {
+    min-height: 6rem;
+    font-size: clamp(2.5rem, 12vw, 4.5rem);
+  }
+
+  .readerCopy :global(.prose) {
+    font-size: 1.2rem;
+  }
+}

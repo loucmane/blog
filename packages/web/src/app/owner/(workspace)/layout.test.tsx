@@ -38,8 +38,23 @@ describe('owner workspace layout', () => {
       'Publishing jobs',
       'Subscribers',
       'Reader Lab',
+      'Design lab',
       'Account',
     ])
+  })
+
+  it('links the design lab next to the Reader Lab', async () => {
+    ownerSession.mockResolvedValue({ email: 'owner@example.test', id: 'owner', name: 'Owner' })
+
+    document.body.innerHTML = renderToStaticMarkup(
+      await OwnerWorkspaceLayout({ children: <p>Page</p> }),
+    )
+
+    const navigation = within(screen.getByRole('navigation', { name: 'Owner workspace' }))
+    expect(navigation.getByRole('link', { name: 'Design lab' })).toHaveAttribute(
+      'href',
+      '/owner/design-lab',
+    )
   })
 
   it('sends a visitor who is not signed in to sign-in', async () => {
