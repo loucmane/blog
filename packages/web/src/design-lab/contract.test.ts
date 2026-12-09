@@ -58,25 +58,37 @@ class MetadataRecord {
 }
 
 /**
- * Runs the contract while `Object.prototype` carries one extra field, as after prototype pollution,
- * and returns the direction or what it threw. Nothing else runs while the field is there.
+ * Calls `run` while `Object.prototype` carries one extra field, as after prototype pollution, and
+ * removes the field before returning. Nothing else runs while the field is there.
+ */
+function withInheritedField<T>(field: string, value: unknown, run: () => T): T {
+  Object.defineProperty(Object.prototype, field, { configurable: true, value, writable: true })
+  try {
+    return run()
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)[field]
+  }
+}
+
+/**
+ * Runs the contract while `Object.prototype` carries one extra field, and returns the direction or
+ * what it threw.
  */
 function defineWithInheritedField(
   field: string,
   value: unknown,
   input: unknown,
 ): { readonly direction: DesignLabDirection | null; readonly error: unknown } {
-  Object.defineProperty(Object.prototype, field, { configurable: true, value, writable: true })
-  try {
-    return {
-      direction: defineDesignLabDirection(input as DesignLabDirectionDefinition),
-      error: null,
+  return withInheritedField(field, value, () => {
+    try {
+      return {
+        direction: defineDesignLabDirection(input as DesignLabDirectionDefinition),
+        error: null,
+      }
+    } catch (error) {
+      return { direction: null, error }
     }
-  } catch (error) {
-    return { direction: null, error }
-  } finally {
-    delete (Object.prototype as Record<string, unknown>)[field]
-  }
+  })
 }
 
 function sources(directory: string): { readonly file: string; readonly source: string }[] {
@@ -285,6 +297,32 @@ describe('design-lab direction contract', () => {
       expect(Object.hasOwn(Object.prototype, field)).toBe(false)
     }
   })
+
+  it.each(['desk', 'reader'] as const)(
+    'never looks up an inherited %s view, even in a direction validated before it was inherited',
+    (view) => {
+      function InheritedView(_props: DesignLabViewProps) {
+        return null
+      }
+      // The registry validated its control, which draws only write, when this file loaded. Each
+      // lookup runs while every object still inherits the view.
+      const lookups = withInheritedField(view, InheritedView, () =>
+        [defineDesignLabDirection(definition()), designLabRegistry.control].map((direction) => ({
+          found: direction.views[view],
+          inherited: view in direction.views,
+          viewOrder: [...direction.viewOrder],
+        })),
+      )
+
+      expect(lookups).toEqual([
+        { found: undefined, inherited: false, viewOrder: ['write'] },
+        { found: undefined, inherited: false, viewOrder: ['write'] },
+      ])
+      expect(Object.getPrototypeOf(designLabRegistry.control.views)).toBeNull()
+      expect(Object.isFrozen(designLabRegistry.control.views)).toBe(true)
+      expect(Object.hasOwn(Object.prototype, view)).toBe(false)
+    },
+  )
 
   it.each([
     [{}, 'must provide a write view'],

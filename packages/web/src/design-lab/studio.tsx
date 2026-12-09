@@ -51,7 +51,9 @@ export function DesignLabStudio({
     timeZone,
   })
   const direction = designLabRegistry.find(activeId) ?? designLabRegistry.control
-  const view: DesignLabView = direction.views[requestedView] ? requestedView : 'write'
+  // Only a view the direction registers is drawn. Any other, such as Folio's desk after a switch to
+  // a direction that draws only write, falls back to write.
+  const view: DesignLabView = direction.viewOrder.includes(requestedView) ? requestedView : 'write'
   const View = direction.views[view] ?? direction.views.write
   const articleId = state.article?.id ?? null
 
@@ -73,7 +75,7 @@ export function DesignLabStudio({
   }
 
   function showView(next: DesignLabView, moveFocus: boolean) {
-    if (!direction.views[next] || next === view) return
+    if (!direction.viewOrder.includes(next) || next === view) return
     setRequestedView(next)
     setAnnouncement(`${designLabViewLabels[next]} view.`)
     // A view's own control unmounts with it, so focus moves to the new view.

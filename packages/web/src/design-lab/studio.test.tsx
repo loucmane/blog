@@ -143,6 +143,11 @@ function stage(): HTMLElement {
   return element
 }
 
+/** A view no direction registers. Only prototype pollution could reach it. */
+function InheritedView() {
+  return <p>An inherited view</p>
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   vi.setSystemTime(new Date('2026-12-01T10:00:00.000Z'))
@@ -283,6 +288,42 @@ describe('DesignLabStudio', () => {
     expect(labBar().queryByRole('group', { name: /views$/ })).toBeNull()
     expect(requests).toEqual([])
   })
+
+  it.each([
+    ['desk', 'Desk'],
+    ['reader', 'Reader'],
+  ])(
+    'falls back to write when a switch lands on a direction without the %s view, even an inherited one',
+    (view, label) => {
+      renderStudio('folio', workspace())
+      fireEvent.click(
+        within(labBar().getByRole('group', { name: 'Folio views' })).getByRole('button', {
+          name: label,
+        }),
+      )
+      expect(stage()).toHaveAttribute('data-design-lab-view', view)
+
+      // Current workspace draws only write. While the switch renders, every object inherits the
+      // requested view, as after prototype pollution.
+      Object.defineProperty(Object.prototype, view, {
+        configurable: true,
+        value: InheritedView,
+        writable: true,
+      })
+      try {
+        fireEvent.click(labBar().getByRole('link', { name: 'Current workspace' }))
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[view]
+      }
+
+      expect(stage()).toHaveAttribute('data-design-lab-direction', 'current-workspace')
+      expect(stage()).toHaveAttribute('data-design-lab-view', 'write')
+      expect(screen.queryByText('An inherited view')).toBeNull()
+      expect(screen.getByRole('textbox', { name: 'Story title' })).toHaveValue('Saved story')
+      expect(labBar().queryByRole('group', { name: /views$/ })).toBeNull()
+      expect(requests).toEqual([])
+    },
+  )
 
   it('opens the direction named by the URL when the browser restores a switched page', () => {
     routing.pathname = '/owner/design-lab/current-workspace/stories/article-1'

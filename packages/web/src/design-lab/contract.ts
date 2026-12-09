@@ -105,7 +105,9 @@ function requireViews(id: string, views: unknown): DesignLabDirectionViews {
   for (const view of requiredDesignLabViews) {
     if (ownField(views, view) === undefined) fail(id, `the direction must provide a ${view} view.`)
   }
-  const checked: Partial<Record<DesignLabView, DesignLabViewComponent>> = {}
+  // No prototype, so a lookup finds only the views checked here, never one inherited from a
+  // prototype, even a polluted `Object.prototype`.
+  const checked = Object.create(null) as Partial<Record<DesignLabView, DesignLabViewComponent>>
   for (const view of designLabViews) {
     const component = ownField(views, view)
     if (component === undefined) continue
