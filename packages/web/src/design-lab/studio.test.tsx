@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { ContentNode } from '@/server/content/document'
 import type { Article, ArticleRevision } from '@/server/content/domain'
 import type { OwnerStoryWorkspace } from '@/server/owner/workspace'
 
@@ -15,10 +16,41 @@ vi.mock('next/navigation', () => ({
   usePathname: () => routing.pathname,
   useRouter: () => router,
 }))
-// TipTap needs a real layout engine; a textarea stands in for the body editor here.
+
+interface StubDocument {
+  readonly content?: readonly { readonly content?: readonly { readonly text?: string }[] }[]
+}
+
+/**
+ * TipTap needs a real layout engine, so an editable textarea stands in for the body editor. It
+ * shows each block's text on its own line and sends its text back as a one-paragraph document,
+ * which is how an owner's edit reaches the controller.
+ */
+const stubBody = vi.hoisted(() => ({
+  document: (text: string) => ({
+    content: [
+      text ? { content: [{ text, type: 'text' }], type: 'paragraph' } : { type: 'paragraph' },
+    ],
+    type: 'doc',
+  }),
+  text: (document: StubDocument) =>
+    (document.content ?? [])
+      .map(({ content = [] }) => content.map(({ text = '' }) => text).join(''))
+      .join('\n'),
+}))
 vi.mock('@/components/owner/structured-editor', () => ({
-  StructuredEditor: ({ value }: { value: unknown }) => (
-    <textarea aria-label="Story body" readOnly value={JSON.stringify(value)} />
+  StructuredEditor: ({
+    onChange,
+    value,
+  }: {
+    onChange: (document: unknown) => void
+    value: StubDocument
+  }) => (
+    <textarea
+      aria-label="Story body"
+      onChange={(event) => onChange(stubBody.document(event.target.value))}
+      value={stubBody.text(value)}
+    />
   ),
 }))
 vi.mock('@/components/owner/media-library', () => ({
@@ -33,6 +65,8 @@ interface RecordedRequest {
 
 const requests: RecordedRequest[] = []
 let serverArticle: Article
+/** The body of the story's latest saved revision. */
+let serverDocument: ContentNode
 
 function revision(number: number, title: string, dek: string): ArticleRevision {
   return {
@@ -41,10 +75,7 @@ function revision(number: number, title: string, dek: string): ArticleRevision {
     dek,
     document: {
       articleId: 'article-1',
-      document: {
-        content: [{ content: [{ text: 'Saved story text.', type: 'text' }], type: 'paragraph' }],
-        type: 'doc',
-      },
+      document: serverDocument,
       migrationProvenance: [],
       schemaVersion: 4,
       title,
@@ -69,6 +100,7 @@ const fetchMock = vi.fn(async (url: string, init: RequestInit = {}) => {
   const body = JSON.parse(String(init.body)) as Record<string, unknown>
   const method = init.method ?? 'GET'
   requests.push({ body, method, url })
+  if (body.document !== undefined) serverDocument = body.document as ContentNode
   serverArticle = {
     ...serverArticle,
     dek: String(body.dek),
@@ -117,6 +149,10 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock)
   requests.length = 0
   routing.replace.mockReset()
+  serverDocument = {
+    content: [{ content: [{ text: 'Saved story text.', type: 'text' }], type: 'paragraph' }],
+    type: 'doc',
+  }
   serverArticle = {
     createdAt: '2026-12-01T09:00:00.000Z',
     currentDraftRevisionId: 'revision-1',
@@ -144,22 +180,29 @@ afterEach(() => {
 })
 
 describe('DesignLabStudio', () => {
-  it('switches direction in place and carries the unsaved draft to one autosave', async () => {
+  it('switches direction in place and carries the unsaved summary and body to one autosave', async () => {
     renderStudio('folio', workspace())
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Edit Saved story in Folio')
     expect(stage()).toHaveAttribute('data-design-lab-direction', 'folio')
+    expect(screen.getByRole('textbox', { name: 'Story body' })).toHaveValue('Saved story text.')
 
-    const unsaved = 'Typed in Folio, not saved yet, and still here in the control.'
+    const summary = 'Typed in Folio, not saved yet, and still here in the control.'
+    const body = 'A body rewritten in Folio, not saved yet, and still here in the control.'
     fireEvent.change(screen.getByRole('textbox', { name: 'Short summary' }), {
-      target: { value: unsaved },
+      target: { value: summary },
+    })
+    fireEvent.change(screen.getByRole('textbox', { name: 'Story body' }), {
+      target: { value: body },
     })
     await advance(500)
     fireEvent.click(labBar().getByRole('link', { name: 'Current workspace' }))
     await advance(0)
 
+    // Both edits are on screen in the control at once, before any save.
     expect(stage()).toHaveAttribute('data-design-lab-direction', 'current-workspace')
     expect(window.location.pathname).toBe('/owner/design-lab/current-workspace/stories/article-1')
-    expect(screen.getByRole('textbox', { name: 'Short summary' })).toHaveValue(unsaved)
+    expect(screen.getByRole('textbox', { name: 'Short summary' })).toHaveValue(summary)
+    expect(screen.getByRole('textbox', { name: 'Story body' })).toHaveValue(body)
     expect(labBar().getByRole('link', { name: 'Current workspace' })).toHaveAttribute(
       'aria-current',
       'page',
@@ -167,19 +210,31 @@ describe('DesignLabStudio', () => {
     expect(labBar().getByText('Now showing Current workspace.')).toBeInTheDocument()
     expect(requests).toEqual([])
 
-    // The autosave scheduled by the Folio edit is the only save: switching sends nothing.
+    // The autosave scheduled by the Folio edits is the only save, and it carries both of them:
+    // switching sends nothing.
     await advance(1_000)
     expect(requests.map(({ method, url }) => `${method} ${url}`)).toEqual([
       'PATCH /api/owner/stories/article-1',
     ])
-    expect(requests[0]!.body).toMatchObject({ dek: unsaved, expectedVersion: 1 })
+    expect(requests[0]!.body).toMatchObject({ dek: summary, expectedVersion: 1 })
+    expect(requests[0]!.body.document).toEqual(stubBody.document(body))
 
     fireEvent.click(labBar().getByRole('link', { name: 'Folio' }))
     await advance(5_000)
     expect(stage()).toHaveAttribute('data-design-lab-direction', 'folio')
-    expect(screen.getByRole('textbox', { name: 'Short summary' })).toHaveValue(unsaved)
+    expect(screen.getByRole('textbox', { name: 'Short summary' })).toHaveValue(summary)
+    expect(screen.getByRole('textbox', { name: 'Story body' })).toHaveValue(body)
     expect(requests).toHaveLength(1)
     expect(routing.replace).not.toHaveBeenCalled()
+
+    // A reload opens what that one save stored, and leaves no recovery copy to offer.
+    cleanup()
+    renderStudio('folio', workspace())
+    expect(screen.getByRole('textbox', { name: 'Short summary' })).toHaveValue(summary)
+    expect(screen.getByRole('textbox', { name: 'Story body' })).toHaveValue(body)
+    expect(screen.queryByRole('alert')).toBeNull()
+    await advance(5_000)
+    expect(requests).toHaveLength(1)
   })
 
   it('opens a new story in whichever direction is showing when its first save returns', async () => {

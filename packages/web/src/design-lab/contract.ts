@@ -11,8 +11,10 @@ import type {
 /*
  * The design-lab direction contract. It fails closed: a direction with an invalid id, incomplete or
  * unknown metadata, a missing or unknown view, or a view that is not a component is rejected when
- * the registry loads, so the lab never renders half a direction. Directions are presentation only;
- * the shared editor controller owns the story (see README.md).
+ * the registry loads, so the lab never renders half a direction. The direction, its metadata, and
+ * its views must be plain records that hold every required field themselves: a field inherited
+ * through a prototype counts as missing. Directions are presentation only; the shared editor
+ * controller owns the story (see README.md).
  */
 
 export class DesignLabDirectionError extends TypeError {
@@ -51,8 +53,22 @@ function fail(id: string, problem: string): never {
   throw new DesignLabDirectionError(`Design-lab direction "${id}": ${problem}`)
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+/**
+ * An object literal or a null-prototype record. An array, a class instance, or an object made with
+ * `Object.create(other)` is not one.
+ */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+/**
+ * A field the record holds itself. A value inherited from a prototype, even `Object.prototype`,
+ * reads as missing, so the check fails closed.
+ */
+function ownField(record: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined
 }
 
 function requireKnownKeys(
@@ -67,11 +83,11 @@ function requireKnownKeys(
 }
 
 function requireMetadata(id: string, metadata: unknown): DesignLabDirectionMetadata {
-  if (!isPlainObject(metadata)) fail(id, 'metadata must be an object.')
+  if (!isPlainRecord(metadata)) fail(id, 'metadata must be a plain object.')
   requireKnownKeys(id, 'metadata field', metadata, metadataFields)
   const checked: Partial<Record<keyof DesignLabDirectionMetadata, string>> = {}
   for (const field of metadataFields) {
-    const value = metadata[field]
+    const value = ownField(metadata, field)
     const text = typeof value === 'string' ? value.trim() : ''
     if (!text) fail(id, `metadata.${field} must be a non-empty string.`)
     if (/[\r\n]/.test(text)) fail(id, `metadata.${field} must be one line.`)
@@ -84,14 +100,14 @@ function requireMetadata(id: string, metadata: unknown): DesignLabDirectionMetad
 }
 
 function requireViews(id: string, views: unknown): DesignLabDirectionViews {
-  if (!isPlainObject(views)) fail(id, 'views must be an object.')
+  if (!isPlainRecord(views)) fail(id, 'views must be a plain object.')
   requireKnownKeys(id, 'view', views, designLabViews)
   for (const view of requiredDesignLabViews) {
-    if (views[view] === undefined) fail(id, `the direction must provide a ${view} view.`)
+    if (ownField(views, view) === undefined) fail(id, `the direction must provide a ${view} view.`)
   }
   const checked: Partial<Record<DesignLabView, DesignLabViewComponent>> = {}
   for (const view of designLabViews) {
-    const component = views[view]
+    const component = ownField(views, view)
     if (component === undefined) continue
     if (typeof component !== 'function') {
       fail(id, `the ${view} view must be a function component.`)
@@ -110,22 +126,23 @@ export function defineDesignLabDirection(
 ): DesignLabDirection {
   const validated = validatedDirections.get(definition)
   if (validated) return validated
-  if (!isPlainObject(definition)) {
-    throw new DesignLabDirectionError('A design-lab direction must be an object.')
+  const input: unknown = definition
+  if (!isPlainRecord(input)) {
+    throw new DesignLabDirectionError('A design-lab direction must be a plain object.')
   }
-  const { id } = definition
+  const id = ownField(input, 'id')
   if (typeof id !== 'string' || id.length > maxIdLength || !directionIdPattern.test(id)) {
     throw new DesignLabDirectionError(
       `Design-lab direction id ${JSON.stringify(id)} must be short lowercase kebab-case, such as "folio".`,
     )
   }
-  requireKnownKeys(id, 'direction field', definition as never, definitionFields)
-  const metadata = requireMetadata(id, definition.metadata)
-  const views = requireViews(id, definition.views)
+  requireKnownKeys(id, 'direction field', input, definitionFields)
+  const metadata = requireMetadata(id, ownField(input, 'metadata'))
+  const views = requireViews(id, ownField(input, 'views'))
   const direction: DesignLabDirection = Object.freeze({
     id,
     metadata,
-    viewOrder: Object.freeze(designLabViews.filter((view) => views[view] !== undefined)),
+    viewOrder: Object.freeze(designLabViews.filter((view) => Object.hasOwn(views, view))),
     views,
   })
   validatedDirections.set(direction, direction)

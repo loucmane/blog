@@ -1,5 +1,14 @@
+import { randomUUID } from 'node:crypto'
+
 import AxeBuilder from '@axe-core/playwright'
-import { expect, test, type BrowserContext, type Page, type Request } from '@playwright/test'
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type Page,
+  type Request,
+  type TestInfo,
+} from '@playwright/test'
 
 const ownerTestToken = 'task43-owner-test-token-with-more-than-thirty-two-bytes'
 const viewports = [
@@ -36,6 +45,30 @@ function labBar(page: Page) {
 /** The editor's save status; the media library announces uploads in a status of its own. */
 function saveStatus(page: Page) {
   return page.locator('[role="status"][data-save-state]')
+}
+
+/** The shared rich-text body editor, which every direction renders. */
+function storyBody(page: Page) {
+  return page.getByRole('textbox', { name: 'Story body' })
+}
+
+/**
+ * A story title no other test, project, repeat, or retry uses. Both projects share one fixture
+ * server, and the first save derives the story's slug from its title, so a title used twice fails
+ * with "The slug … is already in use". The random part covers runs in the same millisecond.
+ */
+function uniqueTitle(prefix: string, testInfo: TestInfo) {
+  return `${prefix} ${testInfo.project.name} ${testInfo.repeatEachIndex}-${testInfo.retry} ${randomUUID().slice(0, 8)}`
+}
+
+interface SavedNode {
+  readonly content?: readonly SavedNode[]
+  readonly text?: string
+}
+
+/** Every text node of a saved story document, in order. */
+function documentText(node: SavedNode): string {
+  return (node.text ?? '') + (node.content ?? []).map(documentText).join('')
 }
 
 /** Starts a story in Folio and waits until its first save has opened it at its own lab URL. */
@@ -116,7 +149,7 @@ test('runs the owner workflow in Folio: create, autosave, reload, preview, publi
 }, testInfo) => {
   test.setTimeout(90_000)
   await authenticate(context)
-  const title = `Folio workflow ${testInfo.project.name} ${Date.now()}`
+  const title = uniqueTitle('Folio workflow', testInfo)
   const articleId = await createFolioStory(page, title)
 
   const summary = 'An autosaved summary written in Folio after the story was created.'
@@ -164,33 +197,43 @@ test('keeps unsaved text when switching to the current workspace, with no second
 }, testInfo) => {
   test.setTimeout(60_000)
   await authenticate(context)
-  const articleId = await createFolioStory(page, `Switching ${testInfo.project.name} ${Date.now()}`)
+  const articleId = await createFolioStory(page, uniqueTitle('Switching', testInfo))
   const saves: Request[] = []
   page.on('request', (request) => {
     if (isStorySave(request, articleId)) saves.push(request)
   })
 
-  const unsaved = 'Typed in Folio and carried, unsaved, into the current workspace.'
-  await page.getByRole('textbox', { name: 'Short summary' }).fill(unsaved)
+  const summary = 'Typed in Folio and carried, unsaved, into the current workspace.'
+  const body = 'A body rewritten in Folio and carried, unsaved, into the current workspace.'
+  await page.getByRole('textbox', { name: 'Short summary' }).fill(summary)
+  await storyBody(page).fill(body)
   await labBar(page).getByRole('link', { name: 'Current workspace' }).click()
 
+  // Both edits show in the control at once. A remount would show the saved text instead.
   await expect(page).toHaveURL(`/owner/design-lab/current-workspace/stories/${articleId}`)
   await expect(page.locator('[data-design-lab-direction="current-workspace"]')).toBeVisible()
-  await expect(page.getByLabel('Short summary')).toHaveValue(unsaved)
+  await expect(page.getByLabel('Short summary')).toHaveValue(summary)
+  await expect(storyBody(page)).toHaveText(body)
   await expect(saveStatus(page)).toHaveText(/^Saved/, { timeout: 15_000 })
   // Long enough for a second autosave or a replayed save to show up if one were sent.
   await page.waitForTimeout(3_000)
   expect(saves).toHaveLength(1)
-  expect(saves[0]!.postDataJSON()).toMatchObject({ dek: unsaved })
+  // The one save carries the summary and the body document together.
+  const saved = saves[0]!.postDataJSON() as { readonly dek: unknown; readonly document: SavedNode }
+  expect(saved.dek).toBe(summary)
+  expect(saved.document).toMatchObject({ type: 'doc' })
+  expect(documentText(saved.document)).toBe(body)
 
   await page.reload()
   await expect(page.locator('[data-design-lab-direction="current-workspace"]')).toBeVisible()
-  await expect(page.getByLabel('Short summary')).toHaveValue(unsaved)
+  await expect(page.getByLabel('Short summary')).toHaveValue(summary)
+  await expect(storyBody(page)).toHaveText(body)
   expect(saves).toHaveLength(1)
 })
 
-test('operates the design lab from the keyboard', async ({ context, page }) => {
+test('operates the design lab from the keyboard', async ({ context, page }, testInfo) => {
   await authenticate(context)
+  const storyTitle = uniqueTitle('Keyboard', testInfo)
   await page.goto('/owner/design-lab')
   await page.getByRole('link', { name: 'Write a new story in Folio' }).focus()
   await page.keyboard.press('Enter')
@@ -198,13 +241,13 @@ test('operates the design lab from the keyboard', async ({ context, page }) => {
 
   const title = page.getByRole('textbox', { name: 'Story title' })
   await title.focus()
-  await page.keyboard.type('A story written from the keyboard')
+  await page.keyboard.type(storyTitle)
   await page.keyboard.press('Tab')
   await expect(page.getByRole('textbox', { name: 'Short summary' })).toBeFocused()
   await page.keyboard.type('Every lab control works without a pointer.')
   // The first save opens the story at its own URL; wait for it so the page does not reload below.
   await expect(page).toHaveURL(/\/owner\/design-lab\/folio\/stories\/article-[^/]+$/)
-  await expect(title).toHaveValue('A story written from the keyboard')
+  await expect(title).toHaveValue(storyTitle)
 
   const bar = labBar(page)
   await bar.getByRole('link', { name: 'All directions' }).focus()
@@ -222,20 +265,20 @@ test('operates the design lab from the keyboard', async ({ context, page }) => {
   await expect(bar.getByRole('link', { name: 'Current workspace' })).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(page.locator('[data-design-lab-direction="current-workspace"]')).toBeVisible()
-  await expect(page.getByLabel('Story title', { exact: true })).toHaveValue(
-    'A story written from the keyboard',
-  )
+  await expect(page.getByLabel('Story title', { exact: true })).toHaveValue(storyTitle)
 
   await bar.getByRole('button', { name: 'Next direction: Folio' }).focus()
   await page.keyboard.press('Enter')
   await expect(page.locator('[data-design-lab-direction="folio"]')).toBeVisible()
+  await expect(title).toHaveValue(storyTitle)
   await bar.getByRole('button', { name: 'Desk' }).focus()
   await page.keyboard.press('Space')
   await expect(page.locator('[data-design-lab-view="desk"]')).toBeVisible()
+  await expect(page.getByRole('heading', { exact: true, level: 3, name: storyTitle })).toBeVisible()
   await page.getByRole('button', { name: 'Continue writing' }).focus()
   await page.keyboard.press('Enter')
   await expect(page.locator('[data-design-lab-view="write"]')).toBeFocused()
-  await expect(title).toHaveValue('A story written from the keyboard')
+  await expect(title).toHaveValue(storyTitle)
 })
 
 test('keeps the lab, Folio, and the current workspace free of serious axe violations at 390 and 1440 pixels', async ({
@@ -244,10 +287,7 @@ test('keeps the lab, Folio, and the current workspace free of serious axe violat
 }, testInfo) => {
   test.setTimeout(120_000)
   await authenticate(context)
-  const articleId = await createFolioStory(
-    page,
-    `Accessible ${testInfo.project.name} ${Date.now()}`,
-  )
+  const articleId = await createFolioStory(page, uniqueTitle('Accessible', testInfo))
 
   for (const viewport of viewports) {
     await page.setViewportSize(viewport)

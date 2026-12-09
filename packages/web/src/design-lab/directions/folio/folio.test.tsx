@@ -370,6 +370,54 @@ describe('Folio', () => {
     expect(nav.showView).toHaveBeenCalledWith('write')
   })
 
+  it('tells a first scheduled publication from a scheduled update to a published story', () => {
+    const scheduledAt = '2026-12-06T07:00:00.000Z'
+    const day = new Date(scheduledAt).toLocaleDateString(undefined, {
+      day: 'numeric',
+      month: 'short',
+      timeZone: 'Europe/Stockholm',
+      weekday: 'long',
+    })
+    const time = new Date(scheduledAt).toLocaleTimeString(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'Europe/Stockholm',
+    })
+    const scheduled: Article = {
+      ...article,
+      scheduledAt,
+      scheduledRevisionId: 'revision-2',
+      status: 'scheduled',
+    }
+
+    // Never published: readers see nothing until the release.
+    renderView(FolioReader, 'reader', { article: scheduled })
+    expect(screen.getByText('Scheduled')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        `Readers see it from ${day} at ${time}. Until then, only you can see it. This page shows your latest edits.`,
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/published version/)).toBeNull()
+    cleanup()
+
+    // Published before: the published version stays live until the update replaces it.
+    renderView(FolioReader, 'reader', {
+      article: {
+        ...scheduled,
+        publishedAt: '2026-12-01T08:30:00.000Z',
+        publishedRevisionId: 'revision-1',
+      },
+    })
+    expect(screen.getByText('Update scheduled')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        `Readers get the scheduled update on ${day} at ${time}. Until then, the published version stays live, unless you took the story down. This page shows your latest edits.`,
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/only you can see it/)).toBeNull()
+  })
+
   it.each([
     ['desk', FolioDesk],
     ['write', FolioWrite],

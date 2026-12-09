@@ -62,6 +62,9 @@ no new route, API, persistence, or publication logic.
   `collection`, `name`, `order`, `ownerFit`, `risk`, `signature`, and `thesis` are all required);
 - a missing `write` view, an unknown view, or a view that is not a function component;
 - an unknown direction field;
+- a direction, metadata, or views object that is not a plain record (an object literal or a
+  null-prototype object), and a required field the record only inherits: an inherited field counts
+  as missing;
 - an empty registry, a duplicate id or name, or a control that is not registered.
 
 `contract.test.ts` also scans every direction for data access (`fetch`, storage, sockets),

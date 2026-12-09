@@ -106,6 +106,12 @@ describe('design-lab view helpers', () => {
       'A summary long enough for readers.',
       { content: [paragraph('Some body text that is long enough.')], type: 'doc' },
     ],
+    [
+      'a long headline with padding over an empty body',
+      '   A headline long enough to pass for story text   ',
+      'A summary long enough for readers.',
+      { content: [{ type: 'paragraph' }], type: 'doc' },
+    ],
   ])('matches the server publication checks for %s', (_case, title, dek, document) => {
     const server = publicationReadiness({
       dek,
@@ -116,6 +122,20 @@ describe('design-lab view helpers', () => {
       .filter(({ ready }) => !ready)
       .map(({ id }) => (id === 'summary' ? 'dek' : id))
     expect(blocked).toEqual(server.map(({ field }) => field))
+  })
+
+  it('does not count a padded headline as story text', () => {
+    const checks = readinessChecks({
+      dek: 'A summary long enough for readers.',
+      document: { content: [{ type: 'paragraph' }], type: 'doc' },
+      title: '\t  A headline long enough to pass for story text  \n',
+    })
+
+    expect(checks.map(({ id, ready }) => [id, ready])).toEqual([
+      ['title', true],
+      ['summary', true],
+      ['body', false],
+    ])
   })
 
   it('finds the first image as the lead image and can leave it out of the body', () => {
@@ -190,6 +210,7 @@ describe('design-lab view helpers', () => {
         weekday: 'long',
       }),
       place: 'Stockholm',
+      replacesPublished: false,
       time: new Date(article.scheduledAt!).toLocaleTimeString(undefined, {
         hour: '2-digit',
         minute: '2-digit',
@@ -199,5 +220,20 @@ describe('design-lab view helpers', () => {
     expect(scheduledRelease(state())).toBeNull()
     expect(scheduledRelease(state({ article: { ...article, status: 'draft' } }))).toBeNull()
     expect(scheduledRelease(state({ article, deleted: true }))).toBeNull()
+  })
+
+  it('tells a first scheduled publication from an update that replaces a published version', () => {
+    const update = {
+      ...article,
+      publishedAt: '2026-12-01T08:30:00.000Z',
+      publishedRevisionId: 'revision-1',
+    }
+
+    expect(scheduledRelease(state({ article }))?.replacesPublished).toBe(false)
+    expect(scheduledRelease(state({ article: update }))?.replacesPublished).toBe(true)
+    // The public reader needs both fields before it shows a published version.
+    expect(
+      scheduledRelease(state({ article: { ...update, publishedAt: null } }))?.replacesPublished,
+    ).toBe(false)
   })
 })

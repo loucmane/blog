@@ -66,14 +66,17 @@ function collectText(node: JSONContent, parts: string[]) {
 
 /** The story's text without its title, as the server measures it before publishing. */
 export function storyBodyText(title: string, document: JSONContent): string {
-  const parts = [title]
+  // The server saves the title trimmed (server/owner/contracts.ts) and removes that trimmed title
+  // from the story's text. Removing the untrimmed one would leave a padded headline in the text.
+  const headline = title.trim()
+  const parts = [headline]
   collectText(document, parts)
   return parts
     .filter((part) => part.trim().length > 0)
     .join(' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(title, '')
+    .replace(headline, '')
     .trim()
 }
 
@@ -183,12 +186,25 @@ export function headingOutline(document: JSONContent): readonly string[] {
   return headings
 }
 
+export interface ScheduledRelease {
+  readonly day: string
+  readonly place: string
+  /**
+   * The story already has a published version, so the release replaces it. If the story was live
+   * when it was scheduled, the public reader keeps showing that version until the release
+   * (`visibleRevisionId` in server/content/reader.ts). If it had been unpublished, readers see
+   * nothing until then. The article cannot tell these apart: only the publication job, which the
+   * editor never loads, records the status the story was scheduled from.
+   */
+  readonly replacesPublished: boolean
+  readonly time: string
+}
+
 /** The scheduled release in the owner's time zone, or null when nothing is scheduled. */
-export function scheduledRelease(
-  state: StoryEditorState,
-): { readonly day: string; readonly place: string; readonly time: string } | null {
-  const scheduledAt = state.article?.status === 'scheduled' ? state.article.scheduledAt : null
-  if (!scheduledAt || state.deleted) return null
+export function scheduledRelease(state: StoryEditorState): ScheduledRelease | null {
+  const { article } = state
+  const scheduledAt = article?.status === 'scheduled' ? article.scheduledAt : null
+  if (!article || !scheduledAt || state.deleted) return null
   const date = new Date(scheduledAt)
   if (Number.isNaN(date.getTime())) return null
   const { timeZone } = state
@@ -200,6 +216,8 @@ export function scheduledRelease(
       weekday: 'long',
     }),
     place: (timeZone.split('/').at(-1) ?? timeZone).replaceAll('_', ' '),
+    // The reader needs both fields before it shows a published version.
+    replacesPublished: article.publishedRevisionId !== null && article.publishedAt !== null,
     time: date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone }),
   }
 }

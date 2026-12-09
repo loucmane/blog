@@ -16,7 +16,7 @@ import {
   groupDesignLabDirections,
 } from './navigation'
 import { designLabRegistry } from './registry'
-import type { DesignLabDirectionDefinition, DesignLabViewProps } from './types'
+import type { DesignLabDirection, DesignLabDirectionDefinition, DesignLabViewProps } from './types'
 
 const sourceRoot = path.join(process.cwd(), 'packages/web/src')
 const labRoot = path.join(sourceRoot, 'design-lab')
@@ -48,6 +48,35 @@ function definition(
 
 function withMetadata(changes: Record<string, unknown>) {
   return definition({ metadata: { ...definition().metadata, ...changes } })
+}
+
+/** Metadata built by a class: every field is its own, but the record is not a plain object. */
+class MetadataRecord {
+  constructor(fields: object) {
+    Object.assign(this, fields)
+  }
+}
+
+/**
+ * Runs the contract while `Object.prototype` carries one extra field, as after prototype pollution,
+ * and returns the direction or what it threw. Nothing else runs while the field is there.
+ */
+function defineWithInheritedField(
+  field: string,
+  value: unknown,
+  input: unknown,
+): { readonly direction: DesignLabDirection | null; readonly error: unknown } {
+  Object.defineProperty(Object.prototype, field, { configurable: true, value, writable: true })
+  try {
+    return {
+      direction: defineDesignLabDirection(input as DesignLabDirectionDefinition),
+      error: null,
+    }
+  } catch (error) {
+    return { direction: null, error }
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)[field]
+  }
 }
 
 function sources(directory: string): { readonly file: string; readonly source: string }[] {
@@ -189,8 +218,72 @@ describe('design-lab direction contract', () => {
 
   it('rejects metadata that is not an object', () => {
     expect(() => defineDesignLabDirection(definition({ metadata: null }))).toThrow(
-      'metadata must be an object',
+      'metadata must be a plain object',
     )
+  })
+
+  it.each([
+    [
+      'metadata that only inherits its fields',
+      definition({ metadata: Object.create(definition().metadata) }),
+      'metadata must be a plain object',
+    ],
+    [
+      'views that only inherit the write view',
+      definition({ views: Object.create({ write: View }) }),
+      'views must be a plain object',
+    ],
+    [
+      'a direction that only inherits its fields',
+      Object.create(definition()),
+      'A design-lab direction must be a plain object',
+    ],
+    [
+      'metadata built by a class',
+      definition({ metadata: new MetadataRecord(definition().metadata) }),
+      'metadata must be a plain object',
+    ],
+    ['views given as an array', definition({ views: [View] }), 'views must be a plain object'],
+  ])('rejects %s', (_case, input, message) => {
+    expect(() => defineDesignLabDirection(input as DesignLabDirectionDefinition)).toThrow(message)
+  })
+
+  it('accepts null-prototype records that hold every field themselves', () => {
+    const metadata = Object.assign(Object.create(null) as object, definition().metadata)
+    const views = Object.assign(Object.create(null) as object, { write: View })
+    const direction = defineDesignLabDirection(definition({ metadata, views }))
+
+    expect(direction.metadata.name).toBe('Sample')
+    expect(direction.viewOrder).toEqual(['write'])
+  })
+
+  it('treats a field inherited from Object.prototype as missing', () => {
+    const withoutThesis: Record<string, unknown> = { ...definition().metadata }
+    delete withoutThesis.thesis
+
+    const metadata = defineWithInheritedField(
+      'thesis',
+      'An inherited thesis.',
+      definition({ metadata: withoutThesis }),
+    )
+    expect(metadata.error).toBeInstanceOf(DesignLabDirectionError)
+    expect((metadata.error as Error).message).toContain(
+      'metadata.thesis must be a non-empty string',
+    )
+
+    const write = defineWithInheritedField('write', View, definition({ views: {} }))
+    expect(write.error).toBeInstanceOf(DesignLabDirectionError)
+    expect((write.error as Error).message).toContain('the direction must provide a write view')
+
+    // An optional view that is only inherited is left out, not drawn.
+    const desk = defineWithInheritedField('desk', View, definition())
+    expect(desk.error).toBeNull()
+    expect(desk.direction?.viewOrder).toEqual(['write'])
+    expect(Object.hasOwn(desk.direction?.views ?? {}, 'desk')).toBe(false)
+
+    for (const field of ['desk', 'thesis', 'write']) {
+      expect(Object.hasOwn(Object.prototype, field)).toBe(false)
+    }
   })
 
   it.each([
@@ -199,7 +292,7 @@ describe('design-lab direction contract', () => {
     [{ write: 'FolioWrite' }, 'the write view must be a function component'],
     [{ desk: {}, write: View }, 'the desk view must be a function component'],
     [{ grid: View, write: View }, 'unknown view "grid"'],
-    [null, 'views must be an object'],
+    [null, 'views must be a plain object'],
   ])('rejects missing, unknown, or invalid views %#', (views, message) => {
     expect(() => defineDesignLabDirection(definition({ views }))).toThrow(message)
   })

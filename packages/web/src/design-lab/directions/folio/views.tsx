@@ -660,9 +660,18 @@ function readerState(state: StoryEditorState) {
       label: 'Live on the site',
     }
   }
+  if (release?.replacesPublished) {
+    // Readers keep the published version until the update only if the story was live when it was
+    // scheduled. The editor cannot know that, so the owner is told when it does not hold.
+    return {
+      detail: `Readers get the scheduled update on ${release.day} at ${release.time}. Until then, the published version stays live, unless you took the story down. This page shows your latest edits.`,
+      dot: styles.dotScheduled,
+      label: 'Update scheduled',
+    }
+  }
   if (release) {
     return {
-      detail: `Readers see it from ${release.day} at ${release.time}. This page shows your latest edits.`,
+      detail: `Readers see it from ${release.day} at ${release.time}. Until then, only you can see it. This page shows your latest edits.`,
       dot: styles.dotScheduled,
       label: 'Scheduled',
     }
