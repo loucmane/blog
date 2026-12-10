@@ -158,10 +158,10 @@
       }
     },
     {
-      "id": "gas-city-coordinator",
+      "id": "blog-coordinator",
       "status": "active",
-      "entrypoint": ".claude/skills/gas-city-coordinator/SKILL.md",
-      "codexLink": ".agents/skills/gas-city-coordinator",
+      "entrypoint": ".claude/skills/blog-coordinator/SKILL.md",
+      "codexLink": ".agents/skills/blog-coordinator",
       "provenance": {
         "type": "project-authored",
         "task": "pr-41-native-beads-onboarding"

@@ -1,6 +1,8 @@
 ---
 name: cross-agent-skill-platform
 description: Maintain and validate this repository's project-owned cross-agent skill platform. Use when adding, importing, reviewing, routing, linking, or testing skills under .claude/skills and .agents/skills, or when producing schema-valid advisory skill-review evidence.
+metadata:
+  audience: coordinator
 ---
 
 # Cross-Agent Skill Platform

@@ -40,7 +40,7 @@ managed historical block above.
 - The project-local agent owns project intent, sequencing, task selection, and
   acceptance. Gas City is the delegated execution layer.
 - Consult the native skills `gc-city`, `gc-rigs`, `gc-agents`, `gc-work`, and
-  `gc-dispatch`, then use the project-local `gas-city-coordinator` skill.
+  `gc-dispatch`, then use the project-local `blog-coordinator` skill.
 - The registered rig is `blog`. Invoke the absolute native client at
   `/home/loucmane/gascity/bin/gc` with isolated
   `GC_HOME=/home/loucmane/gascity/home` and explicit `--rig blog` routing for

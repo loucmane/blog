@@ -22,6 +22,15 @@ const root = new URL('../../', import.meta.url)
 const read = (name) => fs.readFileSync(new URL(name, root), 'utf8')
 const json = (name) => JSON.parse(read(name))
 
+// Frozen evidence is never rewritten. Reconcile complete skill IDs in the
+// inventory, including the IDs in paths and coverage-gap lists.
+const frozenSkillRenames = new Map([['gas-city-coordinator', 'blog-coordinator']])
+
+function assertCoverageInventory(frozen, live) {
+  const resolved = frozen.replace(/[\w-]+/g, (name) => frozenSkillRenames.get(name) ?? name)
+  assert.equal(resolved, live, 'frozen coverage inventory differs from live inventory')
+}
+
 test('every registered skill has a persisted runtime- and schema-valid example', () => {
   const validate = compileSchema(json('schemas/agent-skills/review-result.schema.json'))
   for (const { id } of json('config/agent-skills/catalog.yaml').skills) {
@@ -35,7 +44,7 @@ test('every registered skill has a persisted runtime- and schema-valid example',
 })
 
 test('new examples explicitly distinguish synthetic identity and context from executed reviews', () => {
-  for (const id of ['cross-agent-skill-platform', 'gas-city-coordinator']) {
+  for (const id of ['cross-agent-skill-platform', 'blog-coordinator']) {
     const fixture = json(`tests/agent-skills/fixtures/${id}.json`)
     assert.equal(fixture.synthetic, true)
     assert.match(fixture.provenance, /not a historical review time/)
@@ -47,7 +56,10 @@ test('new examples explicitly distinguish synthetic identity and context from ex
 
 test('generated inventory records all capabilities, relative links, examples and genuine gaps', () => {
   const inventory = coverageInventory()
-  assert.equal(read('docs/agent-skills/coverage-inventory.md'), renderCoverageInventory(inventory))
+  assertCoverageInventory(
+    read('docs/agent-skills/coverage-inventory.md'),
+    renderCoverageInventory(inventory),
+  )
   assert.equal(inventory.skills.length, 12)
   assert.deepEqual(inventory.gaps.missingOrInvalidExamples, [])
   assert.equal(inventory.gaps.noPositiveBeforeHeldout3.length, 5)
@@ -59,6 +71,14 @@ test('generated inventory records all capabilities, relative links, examples and
     assert.ok(row.capabilities.length > 0)
     assert.ok(row.example.endsWith('#reviewResult'))
   }
+})
+
+test('frozen inventory accepts the documented rename and rejects unknown skill IDs', () => {
+  const live = '| blog-coordinator |'
+  assertCoverageInventory('| gas-city-coordinator |', live)
+  assert.throws(() => assertCoverageInventory('| gas-city-coordinator-unknown |', live), {
+    code: 'ERR_ASSERTION',
+  })
 })
 
 function fixtureRoot(t) {
@@ -87,7 +107,7 @@ function writeJson(fixture, name, value) {
 
 test('inventory exposes a deleted, invalid or misattributed persisted example', (t) => {
   const fixture = fixtureRoot(t)
-  const name = 'tests/agent-skills/fixtures/gas-city-coordinator.json'
+  const name = 'tests/agent-skills/fixtures/blog-coordinator.json'
   const original = json(name)
   for (const result of [
     null,
@@ -96,12 +116,12 @@ test('inventory exposes a deleted, invalid or misattributed persisted example', 
   ]) {
     writeJson(fixture, name, { ...original, reviewResult: result })
     assert.deepEqual(coverageInventory({ root: fixture }).gaps.missingOrInvalidExamples, [
-      'gas-city-coordinator',
+      'blog-coordinator',
     ])
   }
   fs.unlinkSync(new URL(name, fixture))
   assert.deepEqual(coverageInventory({ root: fixture }).gaps.missingOrInvalidExamples, [
-    'gas-city-coordinator',
+    'blog-coordinator',
   ])
 })
 

@@ -1,6 +1,8 @@
 ---
 name: seo-distribution
 description: Design and review this magazine's discoverability and distribution. Use when reviewing canonical URLs, slug redirects, structured data, social cards, feeds, sitemap, robots, search or newsletter integration points. Do not use for release evidence (release-witness), reader layout or Core Web Vitals (reader-frontend), block contract or direction registration (editorial-blocks), backend data and jobs (content-platform-backend), or security, sanitization and consent (security-identity-privacy).
+metadata:
+  audience: both
 ---
 
 # SEO and Distribution
