@@ -385,9 +385,14 @@ describe('design-lab direction contract', () => {
 })
 
 describe('registered design-lab directions', () => {
-  it('registers the current workspace as the control, then Folio', () => {
+  it('registers the current workspace as the control, then Folio, Contact, and Halo', () => {
     expect(designLabRegistry.control.id).toBe('current-workspace')
-    expect(designLabRegistry.directions.map(({ id }) => id)).toEqual(['current-workspace', 'folio'])
+    expect(designLabRegistry.directions.map(({ id }) => id)).toEqual([
+      'current-workspace',
+      'folio',
+      'contact',
+      'halo',
+    ])
     expect(designLabRegistry.control.viewOrder).toEqual(['write'])
     expect(designLabRegistry.find('folio')?.viewOrder).toEqual(['desk', 'write', 'reader'])
     expect(designLabRegistry.find('folio')?.metadata).toMatchObject({
@@ -405,7 +410,7 @@ describe('registered design-lab directions', () => {
       ]),
     ).toEqual([
       ['Control', ['current-workspace']],
-      ['Round 4 · Finalists', ['folio']],
+      ['Round 4 · Finalists', ['folio', 'contact', 'halo']],
     ])
   })
 

@@ -283,7 +283,7 @@ describe('DesignLabStudio', () => {
     expect(stage()).toHaveFocus()
 
     fireEvent.click(views.getByRole('button', { name: 'Reader' }))
-    fireEvent.click(labBar().getByRole('button', { name: 'Next direction: Current workspace' }))
+    fireEvent.click(labBar().getByRole('link', { name: 'Current workspace' }))
     expect(stage()).toHaveAttribute('data-design-lab-view', 'write')
     expect(labBar().queryByRole('group', { name: /views$/ })).toBeNull()
     expect(requests).toEqual([])
