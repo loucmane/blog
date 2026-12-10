@@ -258,7 +258,7 @@ test('CI enforces native coordination without reviving legacy witness authority'
 
   assert.match(workflow, /- name: Native Beads and Gas City authority/)
   assert.match(workflow, /id: native_coordination/)
-  assert.match(workflow, /node --test tests\/agent-skills\/blog-coordinator\.test\.mjs/)
+  assert.match(workflow, /node --test tests\/agent-skills\/gas-city-coordinator\.test\.mjs/)
   assert.match(workflow, /Frozen Taskmaster archive integrity/)
   assert.match(workflow, /Frozen Aegis archive integrity/)
   assert.doesNotMatch(workflow, /check-aegis\.py --witness/)

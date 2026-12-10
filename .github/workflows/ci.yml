@@ -444,7 +444,7 @@ jobs:
       - name: Native Beads and Gas City authority
         id: native_coordination
         continue-on-error: true
-        run: node --test tests/agent-skills/blog-coordinator.test.mjs
+        run: node --test tests/agent-skills/gas-city-coordinator.test.mjs
 
       - name: Codex guard and exact legacy-drift baseline
         id: guard
