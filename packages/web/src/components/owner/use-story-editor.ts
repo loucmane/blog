@@ -130,6 +130,21 @@ function editorJson(document: ContentNode): JSONContent {
   return structuredClone(document) as JSONContent
 }
 
+function storeRecoveryCopy(snapshot: DraftSnapshot, savedAt = new Date().toISOString()) {
+  const recoveryDraft: OwnerRecoveryDraft = {
+    articleId: snapshot.article?.id ?? 'new-story',
+    baseVersion: snapshot.article?.version ?? 1,
+    dek: snapshot.dek,
+    document: snapshot.document,
+    savedAt,
+    title: snapshot.title,
+  }
+  window.localStorage.setItem(
+    ownerRecoveryKey(recoveryDraft.articleId),
+    serializeOwnerRecovery(recoveryDraft),
+  )
+}
+
 async function responseJson(response: Response): Promise<Record<string, unknown>> {
   const result = (await response.json()) as Record<string, unknown>
   if (!response.ok) {
@@ -195,6 +210,7 @@ export function useStoryEditor({
   const suppressAutosaveRef = useRef(false)
   // Read when the first save returns, so a new function each render never changes persistDraft.
   const openCreatedStoryRef = useRef(openCreatedStory)
+  const isNewStoryPage = initialWorkspace === null
 
   latestRef.current = { article, dek, document, revisionId: currentRevisionId, title }
   openCreatedStoryRef.current = openCreatedStory
@@ -205,6 +221,8 @@ export function useStoryEditor({
   }, [])
 
   useEffect(() => {
+    // The creating editor already has the edits it stored for the story page.
+    if (article && isNewStoryPage) return
     const key = ownerRecoveryKey(article?.id ?? 'new-story')
     const candidate = parseOwnerRecovery(window.localStorage.getItem(key))
     if (
@@ -215,7 +233,7 @@ export function useStoryEditor({
     ) {
       setRecovery(candidate)
     }
-  }, [article])
+  }, [article, isNewStoryPage])
 
   const persistDraft = useCallback(async (): Promise<MutationResult | null> => {
     if (restoreInProgressRef.current) return null
@@ -280,8 +298,8 @@ export function useStoryEditor({
         ])
       }
       requestIdentityRef.current = null
-      if (generation === dirtyGenerationRef.current) {
-        window.localStorage.removeItem(ownerRecoveryKey(snapshot.article?.id ?? 'new-story'))
+      const hasNewerEdits = generation !== dirtyGenerationRef.current
+      if (!hasNewerEdits) {
         window.localStorage.removeItem(ownerRecoveryKey(result.article.id))
         setSaveState('saved')
         setMessage(
@@ -289,6 +307,19 @@ export function useStoryEditor({
         )
       }
       if (!snapshot.article) {
+        try {
+          if (hasNewerEdits) {
+            // A reload must see these edits as newer than the newly created server draft.
+            const savedAt = Math.max(Date.now(), Date.parse(result.article.updatedAt) + 1)
+            storeRecoveryCopy(latestRef.current, new Date(savedAt).toISOString())
+          }
+          window.localStorage.removeItem(ownerRecoveryKey('new-story'))
+          setRecovery(null)
+        } catch {
+          setMessage(
+            'This browser could not store a recovery copy. Keep this tab open while saving.',
+          )
+        }
         const openStory = openCreatedStoryRef.current
         if (openStory) openStory(result.article.id)
         else router.replace(`/owner/stories/${result.article.id}`)
@@ -338,20 +369,8 @@ export function useStoryEditor({
       suppressAutosaveRef.current = false
       return
     }
-    const snapshot = latestRef.current
-    const recoveryDraft: OwnerRecoveryDraft = {
-      articleId: snapshot.article?.id ?? 'new-story',
-      baseVersion: snapshot.article?.version ?? 1,
-      dek: snapshot.dek,
-      document: snapshot.document,
-      savedAt: new Date().toISOString(),
-      title: snapshot.title,
-    }
     try {
-      window.localStorage.setItem(
-        ownerRecoveryKey(recoveryDraft.articleId),
-        serializeOwnerRecovery(recoveryDraft),
-      )
+      storeRecoveryCopy(latestRef.current)
     } catch {
       setMessage('This browser could not store a recovery copy. Keep this tab open while saving.')
     }
