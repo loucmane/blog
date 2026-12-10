@@ -5,7 +5,7 @@ active task authority for this repository. Historical `.taskmaster/` and legacy
 Aegis workflow data remain preserved but are not active task state.
 
 Project agents coordinate work through the project-local
-`gas-city-coordinator` skill. Gas City owns delegated execution; the
+`blog-coordinator` skill. Gas City owns delegated execution; the
 project-local agent retains intent, sequencing, task selection, and acceptance.
 
 ## Required Routing

@@ -45,13 +45,13 @@ function runCatalogGuard(t, formula, input) {
   return { status: result.status, decision: JSON.parse(output) }
 }
 
-test('Claude and Codex resolve one canonical Gas City coordinator skill', () => {
-  const canonical = path.join(repositoryRoot, '.claude/skills/gas-city-coordinator/SKILL.md')
-  const codexLink = path.join(repositoryRoot, '.agents/skills/gas-city-coordinator')
+test('Claude and Codex resolve one canonical Blog coordinator skill', () => {
+  const canonical = path.join(repositoryRoot, '.claude/skills/blog-coordinator/SKILL.md')
+  const codexLink = path.join(repositoryRoot, '.agents/skills/blog-coordinator')
 
   assert.equal(fs.statSync(canonical).isFile(), true)
   assert.equal(fs.lstatSync(codexLink).isSymbolicLink(), true)
-  assert.equal(fs.readlinkSync(codexLink), '../../.claude/skills/gas-city-coordinator')
+  assert.equal(fs.readlinkSync(codexLink), '../../.claude/skills/blog-coordinator')
   assert.equal(fs.realpathSync(codexLink), path.dirname(canonical))
 })
 
@@ -72,7 +72,7 @@ test('active project authority selects Beads and freezes legacy systems', () => 
 
 test('documents native skills and explicit isolated blog routing', () => {
   const contract = `${normalizedAuthority()} ${read(
-    '.claude/skills/gas-city-coordinator/SKILL.md',
+    '.claude/skills/blog-coordinator/SKILL.md',
   )} ${read('.beads/README.md')}`
     .toLowerCase()
     .replace(/\s+/g, ' ')
@@ -91,7 +91,7 @@ test('documents native skills and explicit isolated blog routing', () => {
 })
 
 test('requires the complete evidence-bounded coordinator lifecycle', () => {
-  const skill = read('.claude/skills/gas-city-coordinator/SKILL.md')
+  const skill = read('.claude/skills/blog-coordinator/SKILL.md')
     .toLowerCase()
     .replace(/\s+/g, ' ')
 
@@ -111,7 +111,7 @@ test('requires the complete evidence-bounded coordinator lifecycle', () => {
 })
 
 test('does not broaden attended operator boundaries', () => {
-  const contract = `${normalizedAuthority()} ${read('.claude/skills/gas-city-coordinator/SKILL.md')
+  const contract = `${normalizedAuthority()} ${read('.claude/skills/blog-coordinator/SKILL.md')
     .toLowerCase()
     .replace(/\s+/g, ' ')}`
 
@@ -239,7 +239,7 @@ test('catalog guard allows exact entries and fails closed on malformed catalogs'
 })
 
 test('coordinator stops unknown formulas before cook or dispatch', () => {
-  const skill = read('.claude/skills/gas-city-coordinator/SKILL.md')
+  const skill = read('.claude/skills/blog-coordinator/SKILL.md')
     .toLowerCase()
     .replace(/\s+/g, ' ')
 
@@ -258,7 +258,7 @@ test('CI enforces native coordination without reviving legacy witness authority'
 
   assert.match(workflow, /- name: Native Beads and Gas City authority/)
   assert.match(workflow, /id: native_coordination/)
-  assert.match(workflow, /node --test tests\/agent-skills\/gas-city-coordinator\.test\.mjs/)
+  assert.match(workflow, /node --test tests\/agent-skills\/blog-coordinator\.test\.mjs/)
   assert.match(workflow, /Frozen Taskmaster archive integrity/)
   assert.match(workflow, /Frozen Aegis archive integrity/)
   assert.doesNotMatch(workflow, /check-aegis\.py --witness/)

@@ -1,9 +1,11 @@
 ---
-name: gas-city-coordinator
+name: blog-coordinator
 description: Coordinate this repository's Beads-authoritative work through the native Blog Gas City rig. Use for reconciling work state, selecting or creating beads, proposing dispatch, delegating managed workers, monitoring execution and worklogs, routing review, and accepting evidence-backed delivery; do not use legacy Taskmaster or Aegis workflow state as active authority.
+metadata:
+  audience: coordinator
 ---
 
-# Gas City Coordinator
+# Blog Coordinator
 
 Coordinate project intent locally and delegate bounded execution to the native
 Gas City runtime. Beads is the sole active task authority. `.taskmaster/` and

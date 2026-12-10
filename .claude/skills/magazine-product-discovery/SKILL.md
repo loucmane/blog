@@ -1,6 +1,8 @@
 ---
 name: magazine-product-discovery
 description: Turn nontechnical owner and reader needs into evidence-backed magazine product decisions, assumptions, open questions, and advisory requirements. Use for product discovery, audience or value-proposition definition, editorial-workflow framing, and requirements reconciliation; do not use for implementation, package upgrades, security-only audits, deployment, migrations, or release verification.
+metadata:
+  audience: both
 ---
 
 # Magazine Product Discovery

@@ -1,6 +1,8 @@
 ---
 name: reader-frontend
 description: Design and review this magazine's public reader experience, typography, responsive layouts, accessibility, performance, and media semantics. Use when reviewing reader pages, components, or Reader Lab presentation styles and fonts. Do not use for node and mark types or block contracts (editorial-blocks), backend data (content-platform-backend), security or URL and content sanitization (security-identity-privacy), owner editing UX (owner-publishing-ux), or stack choices (stack-research-adr).
+metadata:
+  audience: both
 ---
 
 # Reader Frontend
