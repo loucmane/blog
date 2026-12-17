@@ -21,6 +21,7 @@ interface RecordedRequest {
 type Responder = (request: RecordedRequest) => Promise<Response> | Response
 
 const recoveryKey = 'magazine-owner-recovery:v1:article-1'
+const newStoryRecoveryKey = 'magazine-owner-recovery:v1:new-story'
 const requests: RecordedRequest[] = []
 /** Answers for the next requests, in order. Without one, the fake server answers. */
 const scripted: Responder[] = []
@@ -214,7 +215,86 @@ describe('useStoryEditor', () => {
     expect(result.current.state.saveState).toBe('saved')
     expect(result.current.state.article).toMatchObject({ id: 'article-1', version: 2 })
     expect(window.localStorage.getItem(recoveryKey)).toBeNull()
+    expect(window.localStorage.getItem(newStoryRecoveryKey)).toBeNull()
     expect(navigation.replace).toHaveBeenCalledExactlyOnceWith('/owner/stories/article-1')
+  })
+
+  it.each(['error', 'offline'] as const)(
+    'offers edits made during creation on reload when the follow-up save is %s',
+    async (saveState) => {
+      const openCreatedStory = vi.fn(() => ({
+        newStory: window.localStorage.getItem(newStoryRecoveryKey),
+        story: window.localStorage.getItem(recoveryKey),
+      }))
+      const first = renderEditor({ initialWorkspace: null, openCreatedStory })
+      const firstSave = deferred()
+      scripted.push(async (request) => {
+        await firstSave.promise
+        return fakeServer(request)
+      })
+      act(() => first.result.current.actions.changeTitle('Title sent to the server'))
+      await advance(1_500)
+
+      const document = {
+        content: [{ content: [{ text: 'Unsaved body text.', type: 'text' }], type: 'paragraph' }],
+        type: 'doc',
+      }
+      act(() => {
+        first.result.current.actions.changeTitle('Edited title')
+        first.result.current.actions.changeDek('Edited summary')
+        first.result.current.actions.changeDocument(document)
+      })
+      await advance(100)
+      if (saveState === 'error') {
+        scripted.push(() => Response.json({ error: 'Save failed' }, { status: 500 }))
+      } else {
+        vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+      }
+      firstSave.release()
+      await advance(1)
+
+      expect(requests.map(({ method }) => method)).toEqual(
+        saveState === 'error' ? ['POST', 'PATCH'] : ['POST'],
+      )
+      expect(first.result.current.state.saveState).toBe(saveState)
+      expect(first.result.current.state.recovery).toBeNull()
+      expect(openCreatedStory).toHaveBeenCalledExactlyOnceWith('article-1')
+      const atNavigation = openCreatedStory.mock.results[0]!.value!
+      expect(atNavigation.newStory).toBeNull()
+      const edits = {
+        articleId: 'article-1',
+        baseVersion: 1,
+        dek: 'Edited summary',
+        document,
+        title: 'Edited title',
+      }
+      expect(JSON.parse(atNavigation.story ?? '{}')).toMatchObject(edits)
+      expect(window.localStorage.getItem(recoveryKey)).toBe(atNavigation.story)
+
+      first.unmount()
+      const reloaded = renderEditor()
+      expect(reloaded.result.current.state.title).toBe('Title sent to the server')
+      expect(reloaded.result.current.state.recovery).toMatchObject(edits)
+      expect(renderEditor({ initialWorkspace: null }).result.current.state.recovery).toBeNull()
+    },
+  )
+
+  it('keeps the new-story recovery copy when creation fails', async () => {
+    const first = renderEditor({ initialWorkspace: null })
+    scripted.push(() => Response.json({ error: 'Create failed' }, { status: 500 }))
+    const title = 'A draft that has not been created yet'
+    act(() => first.result.current.actions.changeTitle(title))
+    await advance(1_500)
+
+    expect(requests.map(({ method }) => method)).toEqual(['POST'])
+    expect(first.result.current.state.saveState).toBe('error')
+    expect(first.result.current.state.article).toBeNull()
+    expect(window.localStorage.getItem(recoveryKey)).toBeNull()
+    expect(navigation.replace).not.toHaveBeenCalled()
+
+    first.unmount()
+    const reloaded = renderEditor({ initialWorkspace: null })
+    expect(reloaded.result.current.state.recovery).toMatchObject({ articleId: 'new-story', title })
   })
 
   it('replays a save whose response was lost with the same idempotency key', async () => {
