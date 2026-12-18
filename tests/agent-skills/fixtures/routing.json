@@ -325,14 +325,14 @@
       "rationale": "Generic validation remains insufficient without affirmative owner context."
     }
   },
-  "gas-city-coordinator": {
+  "blog-coordinator": {
     "pathPositive": {
       "paths": [
         "AGENTS.md"
       ],
       "taskText": "",
       "expected": [
-        "gas-city-coordinator"
+        "blog-coordinator"
       ],
       "rationale": "The changed path belongs to this review scope, retaining documented overlaps."
     },
@@ -353,7 +353,7 @@
       ],
       "taskText": "",
       "expected": [
-        "gas-city-coordinator",
+        "blog-coordinator",
         "seo-distribution"
       ],
       "rationale": "A mixed change retains both review scopes without first-match precedence."
@@ -362,7 +362,7 @@
       "paths": [],
       "taskText": "Plan gas city dispatch.",
       "expected": [
-        "gas-city-coordinator"
+        "blog-coordinator"
       ],
       "rationale": "An explicit domain phrase selects this advisory skill."
     },
@@ -378,7 +378,7 @@
       "paths": [],
       "taskText": "Plan gas city dispatch. Review canonical urls.",
       "expected": [
-        "gas-city-coordinator",
+        "blog-coordinator",
         "seo-distribution"
       ],
       "rationale": "Two independent domain requests retain both advisory skills."
@@ -814,7 +814,7 @@
       ],
       "taskText": "",
       "expected": [
-        "gas-city-coordinator"
+        "blog-coordinator"
       ],
       "rationale": "A neighboring review scope must not select this skill."
     },
@@ -825,7 +825,7 @@
       ],
       "taskText": "",
       "expected": [
-        "gas-city-coordinator",
+        "blog-coordinator",
         "seo-distribution"
       ],
       "rationale": "A mixed change retains both review scopes without first-match precedence."
@@ -842,7 +842,7 @@
       "paths": [],
       "taskText": "Plan gas city dispatch.",
       "expected": [
-        "gas-city-coordinator"
+        "blog-coordinator"
       ],
       "rationale": "A neighboring domain request must not select this skill."
     },
@@ -850,7 +850,7 @@
       "paths": [],
       "taskText": "Review canonical urls. Plan gas city dispatch.",
       "expected": [
-        "gas-city-coordinator",
+        "blog-coordinator",
         "seo-distribution"
       ],
       "rationale": "Two independent domain requests retain both advisory skills."

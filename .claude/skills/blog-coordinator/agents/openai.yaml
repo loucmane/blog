@@ -1,0 +1,4 @@
+interface:
+  display_name: "Blog Coordinator"
+  short_description: "Coordinate Blog work through Beads and Gas City"
+  default_prompt: "Use $blog-coordinator to reconcile Blog work and propose an evidence-bounded native Gas City dispatch."

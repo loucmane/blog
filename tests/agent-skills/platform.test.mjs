@@ -46,8 +46,8 @@ function copyFixture() {
     ".claude/skills/quality-reliability-observability/references/quality-reliability-observability-output-contract.md",
     ".claude/skills/cross-agent-skill-platform/SKILL.md",
     ".claude/skills/cross-agent-skill-platform/agents/openai.yaml",
-    ".claude/skills/gas-city-coordinator/SKILL.md",
-    ".claude/skills/gas-city-coordinator/agents/openai.yaml",
+    ".claude/skills/blog-coordinator/SKILL.md",
+    ".claude/skills/blog-coordinator/agents/openai.yaml",
     ".claude/skills/magazine-product-discovery/SKILL.md",
     ".claude/skills/magazine-product-discovery/agents/openai.yaml",
     ".claude/skills/owner-publishing-ux/SKILL.md",
@@ -78,8 +78,8 @@ function copyFixture() {
     path.join(root, ".agents/skills/owner-publishing-ux"),
   );
   fs.symlinkSync(
-    "../../.claude/skills/gas-city-coordinator",
-    path.join(root, ".agents/skills/gas-city-coordinator"),
+    "../../.claude/skills/blog-coordinator",
+    path.join(root, ".agents/skills/blog-coordinator"),
   );
   fs.symlinkSync(
     "../../.claude/skills/content-platform-backend",
@@ -230,6 +230,59 @@ test("validates the repository cross-agent platform", () => {
     routes: 12,
     upstreamEntries: 0,
   });
+});
+
+test("accepts each supported skill metadata audience", (t) => {
+  const root = copyFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entrypoint = path.join(root, ".claude/skills/blog-coordinator/SKILL.md");
+  const source = fs.readFileSync(entrypoint, "utf8");
+
+  for (const audience of ["coordinator", "worker", "both"]) {
+    fs.writeFileSync(
+      entrypoint,
+      source.replace(
+        "metadata:\n  audience: coordinator\n",
+        `metadata:\n  audience: ${audience}\n`,
+      ),
+    );
+    const report = validatePlatform({ root });
+    assert.deepEqual(report.errors, [], audience);
+    assert.equal(report.passed, true, audience);
+  }
+});
+
+test("rejects skill metadata outside the audience block format", (t) => {
+  const root = copyFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entrypoint = path.join(root, ".claude/skills/blog-coordinator/SKILL.md");
+  const source = fs.readFileSync(entrypoint, "utf8");
+  const invalidBlocks = [
+    "metadata:",
+    "metadata: { audience: both }",
+    "metadata:\n  audience: owner",
+    "metadata:\n  audience: both\n  owner: blog",
+    "metadata:\n  audience: both\n    owner: blog",
+    "metadata:\n  audience: both\n  audience: worker",
+    "metadata:\n  audience: both\nmetadata:\n  audience: worker",
+  ];
+
+  for (const block of invalidBlocks) {
+    fs.writeFileSync(
+      entrypoint,
+      source.replace("metadata:\n  audience: coordinator\n", `${block}\n`),
+    );
+    const report = validatePlatform({ root });
+    assert.equal(report.passed, false, block);
+    assert.ok(
+      report.errors.some(
+        (error) =>
+          error.startsWith(`${entrypoint}:`) &&
+          /metadata must contain|unsupported frontmatter line/.test(error),
+      ),
+      report.errors.join("\n"),
+    );
+  }
 });
 
 test("rejects absolute Codex skill links", (t) => {

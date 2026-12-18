@@ -81,16 +81,32 @@ function parseFrontmatter(filePath, errors) {
     errors.push(`${filePath}: SKILL.md frontmatter is not closed`);
     return {};
   }
-  const metadata = {};
-  for (const line of lines.slice(1, end)) {
+  const frontmatter = {};
+  for (let index = 1; index < end; index++) {
+    const line = lines[index];
+    if (/^metadata:[ \t]*$/.test(line)) {
+      const audience = /^  audience:[ \t]+(coordinator|worker|both)[ \t]*$/.exec(
+        lines[index + 1],
+      )?.[1];
+      if (!audience || Object.hasOwn(frontmatter, "metadata")) {
+        errors.push(
+          `${filePath}: metadata must contain exactly one audience (coordinator, worker, or both)`,
+        );
+      } else {
+        frontmatter.metadata = { audience };
+        index++;
+      }
+      continue;
+    }
+
     const match = line.match(/^([a-zA-Z0-9_-]+):\s*(.+)$/);
-    if (!match) {
+    if (!match || match[1] === "metadata") {
       errors.push(`${filePath}: unsupported frontmatter line: ${line}`);
       continue;
     }
-    metadata[match[1]] = match[2].trim().replace(/^(["'])(.*)\1$/, "$2");
+    frontmatter[match[1]] = match[2].trim().replace(/^(["'])(.*)\1$/, "$2");
   }
-  return metadata;
+  return frontmatter;
 }
 
 function directoryEntryNames(directory, label, errors) {

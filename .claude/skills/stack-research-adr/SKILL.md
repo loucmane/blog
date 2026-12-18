@@ -1,6 +1,8 @@
 ---
 name: stack-research-adr
 description: Research and compare current stable technology choices from primary sources, then produce cited and reversible architecture decision records. Use for runtime, package, framework, editor, database, authentication, media, search, observability, deployment, version, support, security, compatibility, cost, lock-in, rollback, or ADR decisions; do not use to implement upgrades, edit package files, perform product discovery or UX design, deploy, or execute migrations.
+metadata:
+  audience: both
 ---
 
 # Stack Research ADR

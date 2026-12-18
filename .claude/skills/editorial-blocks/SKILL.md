@@ -1,6 +1,8 @@
 ---
 name: editorial-blocks
 description: Design and review this magazine's reusable editorial blocks, structured document node and mark types, reader rendering, and Reader Lab direction contract. Use when changing document block definitions, their reader projection or shared renderer, or direction registration. Do not use for typography, layout or performance styling (reader-frontend), backend data (content-platform-backend), security or URL and content sanitization (security-identity-privacy), owner editing UX (owner-publishing-ux), or stack choices (stack-research-adr).
+metadata:
+  audience: both
 ---
 
 # Editorial Blocks

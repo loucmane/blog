@@ -1,6 +1,8 @@
 ---
 name: release-witness
 description: Design and review truthful release evidence and rollback readiness for this magazine. Use when preparing a verification report, reconciling PR evidence with CI and host checks, or reviewing security and accessibility signals. Do not use for SEO design (seo-distribution), reader layout or Core Web Vitals (reader-frontend), block contract or direction registration (editorial-blocks), backend data and jobs (content-platform-backend), or security implementation and audits (security-identity-privacy).
+metadata:
+  audience: both
 ---
 
 # Release Witness

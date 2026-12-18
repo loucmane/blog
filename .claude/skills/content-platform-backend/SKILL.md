@@ -1,6 +1,8 @@
 ---
 name: content-platform-backend
 description: Design and review this magazine's content platform and backend, covering domain models, publishing, APIs, PostgreSQL schema and migrations, media, jobs, search indexing, portability, backup and data integrity. Use when designing or reviewing backend data and consistency in packages/web/src/server, packages/web/migrations, or the migration runner. Do not use for owner UX (owner-publishing-ux), stack or ADR choices (stack-research-adr), product discovery (magazine-product-discovery), security and privacy (security-identity-privacy), document nodes, marks or rendering (editorial-blocks), discovery and distribution semantics (seo-distribution), release evidence (release-witness), or test strategy and operational readiness (quality-reliability-observability).
+metadata:
+  audience: both
 ---
 
 # Content Platform and Backend

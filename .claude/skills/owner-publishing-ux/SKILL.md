@@ -1,6 +1,8 @@
 ---
 name: owner-publishing-ux
 description: Design and review safe, plain-language publishing journeys for a nontechnical magazine owner. Use for authoring, autosave, drafts, preview, scheduling, publishing, unpublishing, revisions, media handling, validation, recovery, destructive actions, accessibility, mobile ergonomics, or owner-facing error handling; do not use for product discovery, implementation, stack selection, backend architecture, security-only audits, deployment, or migrations.
+metadata:
+  audience: both
 ---
 
 # Owner Publishing UX

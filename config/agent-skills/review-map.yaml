@@ -176,14 +176,14 @@
       }
     },
     {
-      "id": "gas-city-coordinator",
+      "id": "blog-coordinator",
       "match": [
         ".beads/**",
         "AGENTS.md",
         "CLAUDE.md"
       ],
       "skills": [
-        "gas-city-coordinator"
+        "blog-coordinator"
       ],
       "mode": "advisory",
       "requiredChecks": [

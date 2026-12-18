@@ -11,6 +11,76 @@ const read = (name) => fs.readFileSync(path.join(root, name), 'utf8')
 const json = (name) => JSON.parse(read(name))
 const normalized = (text) => text.toLowerCase().replace(/\s+/g, ' ')
 
+function skillFrontmatterLines(text) {
+  const lines = text.split(/\r?\n/)
+  assert.equal(lines[0], '---', 'SKILL.md must start with frontmatter')
+  const end = lines.indexOf('---', 1)
+  assert.ok(end > 0, 'SKILL.md frontmatter must be closed')
+
+  const fields = lines.slice(1, end)
+  const metadataIndex = fields.findIndex((line) => line.startsWith('metadata:'))
+  if (metadataIndex !== -1) {
+    assert.match(fields[metadataIndex], /^metadata: *$/)
+    assert.match(
+      fields[metadataIndex + 1] ?? '',
+      /^ {2}audience: +(?:coordinator|worker|both) *$/,
+      'metadata must contain one audience field indented by two spaces',
+    )
+    fields.splice(metadataIndex, 2)
+  }
+  for (const field of fields) {
+    assert.doesNotMatch(field, /^(?:\s|metadata:)/, `unsupported frontmatter line: ${field}`)
+  }
+  return fields
+}
+
+export function readSkillFrontmatter(text) {
+  return Object.fromEntries(
+    skillFrontmatterLines(text).map((line) => {
+      const match = line.match(/^([a-z-]+):\s*(.+)$/)
+      assert.ok(match, `unsupported frontmatter line: ${line}`)
+      return [match[1], match[2].trim()]
+    }),
+  )
+}
+
+export function readOrderedSkillFrontmatter(text) {
+  const fields = skillFrontmatterLines(text).join('\n')
+  const match = fields.match(/^name: ([^\n]+)\ndescription: ([^\n]+)$/)
+  assert.ok(match, 'plain YAML frontmatter is required')
+  return { name: match[1], description: match[2] }
+}
+
+export function assertSkillAudienceContract(readFrontmatter) {
+  const flatHeader = ['---', 'name: test-skill', 'description: Use when testing frontmatter.']
+  const withMetadata = (...lines) => [...flatHeader, ...lines, '---', '# Skill'].join('\n')
+  const expected = { name: 'test-skill', description: 'Use when testing frontmatter.' }
+  assert.deepEqual(readFrontmatter(withMetadata()), expected)
+  for (const audience of ['coordinator', 'worker', 'both']) {
+    assert.deepEqual(
+      readFrontmatter(withMetadata('metadata:', `  audience: ${audience}`)),
+      expected,
+    )
+  }
+  for (const lines of [
+    ['metadata: worker'],
+    ['metadata:'],
+    ['metadata:', '  scope: worker'],
+    ['metadata:', '  audience: unknown'],
+    ['metadata:', '    audience: worker'],
+    ['metadata:', '  audience: worker', '  extra: value'],
+    ['metadata:', '  audience: worker', '  audience: both'],
+    ['metadata:', '  audience: worker', 'metadata:', '  audience: both'],
+    ['  audience: worker'],
+  ]) {
+    assert.throws(
+      () => readFrontmatter(withMetadata(...lines)),
+      { name: 'AssertionError' },
+      lines.join('\n'),
+    )
+  }
+}
+
 // Fixture-only path matching, not Task 55's general skill router. Square brackets
 // in Next route names are literal; only * and ** are glob operators here.
 function matches(pattern, file) {
@@ -63,10 +133,9 @@ export function registerSkillContract(skillId, { task = '53' } = {}) {
   })
 
   test(`${skillId}: declares scope, handoffs and invocation metadata`, () => {
-    const header = skill().match(/^---\nname: ([^\n]+)\ndescription: ([^\n]+)\n---/)
-    assert.ok(header, 'plain YAML frontmatter is required')
-    assert.equal(header[1], skillId)
-    const description = header[2]
+    assertSkillAudienceContract(readOrderedSkillFrontmatter)
+    const { name, description } = readOrderedSkillFrontmatter(skill())
+    assert.equal(name, skillId)
     assert.ok(description.length >= 40 && description.length <= 1024)
     assert.equal(/[<>]|:\s| #/.test(description), false)
     assert.match(description, /Use when/)
@@ -78,8 +147,8 @@ export function registerSkillContract(skillId, { task = '53' } = {}) {
     }
     const metadata = read(`${skillRoot}/agents/openai.yaml`)
     assert.match(metadata, /^interface:$/m)
-    assert.match(metadata, /^  display_name: "[^"]+"$/m)
-    assert.match(metadata, /^  short_description: "[^"]{25,64}"$/m)
+    assert.match(metadata, /^ {2}display_name: "[^"]+"$/m)
+    assert.match(metadata, /^ {2}short_description: "[^"]{25,64}"$/m)
     assert.ok(metadata.includes(`$${skillId}`))
     assert.equal(skill().includes('TODO'), false)
   })
@@ -118,8 +187,13 @@ export function registerSkillContract(skillId, { task = '53' } = {}) {
     for (const { file, also = [] } of fixture.paths.positive) {
       const planned = fixture.plannedPaths?.find((item) => item.file === file)
       if (planned) {
-        const row = documents().split('\n').find((line) => line.includes(`\`${file}\``))
-        assert.ok(row?.includes('Planned') && row.includes(planned.bead), `unlabelled plan: ${file}`)
+        const row = documents()
+          .split('\n')
+          .find((line) => line.includes(`\`${file}\``))
+        assert.ok(
+          row?.includes('Planned') && row.includes(planned.bead),
+          `unlabelled plan: ${file}`,
+        )
       } else {
         assert.ok(fs.existsSync(path.join(root, file)), `missing path: ${file}`)
       }

@@ -1,6 +1,8 @@
 ---
 name: quality-reliability-observability
 description: Plan and review this magazine's test strategy, owner acceptance journeys, accessibility automation, performance budgets, structured logging and error reporting, health checks, production verification, restore drills, and incident and rollback readiness. Use when designing or reviewing unit, integration, contract, or browser tests, quality gates and budgets, observability, or recovery readiness, or when changing the test runner configs, config/ci, or the owner acceptance journeys. Do not use for reader presentation or typography (reader-frontend), owner journey design or error copy (owner-publishing-ux), backend data design (content-platform-backend), security audits (security-identity-privacy), release evidence for one specific change (release-witness), or stack and vendor choices (stack-research-adr).
+metadata:
+  audience: both
 ---
 
 # Quality, Reliability, and Observability

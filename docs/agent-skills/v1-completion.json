@@ -350,10 +350,10 @@
   "reviewOutputs": {
     "accepted": 12,
     "sources": [
+      "tests/agent-skills/fixtures/blog-coordinator.json#reviewResult",
       "tests/agent-skills/fixtures/content-platform-backend.json#reviewResult",
       "tests/agent-skills/fixtures/cross-agent-skill-platform.json#reviewResult",
       "tests/agent-skills/fixtures/editorial-blocks.json#reviewResult",
-      "tests/agent-skills/fixtures/gas-city-coordinator.json#reviewResult",
       "tests/agent-skills/fixtures/magazine-product-discovery.json#reviewResult",
       "tests/agent-skills/fixtures/owner-publishing-ux.json#reviewResult",
       "tests/agent-skills/fixtures/quality-reliability-observability.json#reviewResult",

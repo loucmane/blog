@@ -1,6 +1,8 @@
 ---
 name: security-identity-privacy
 description: Design and review the magazine's security, owner identity, authorization, privacy, and supply-chain controls. Use when reviewing authentication, account recovery, sessions, secrets, sanitization, upload security, abuse controls, retention, or a threat model. Do not use for backend data design (content-platform-backend), owner publishing UX (owner-publishing-ux), stack research or ADR choices (stack-research-adr), or product discovery (magazine-product-discovery).
+metadata:
+  audience: both
 ---
 
 # Security, Identity, and Privacy
