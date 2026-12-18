@@ -75,6 +75,10 @@ routing, and server imports, and checks that nothing outside the lab imports it.
 - **Current workspace** (`current-workspace`), the control: today's owner editor, unchanged.
 - **Folio** (`folio`), Round 4 finalist D1: desk, write, and reader views, ported from the August
   lab (`f8d9f62`).
+- **Contact** (`contact`), Round 4 finalist D2. Its desk, write, and reader views pair an
+  image-led worktable with a contact sheet from the story document.
+- **Halo** (`halo`), Round 4 finalist D3. Its desk, write, and reader views use a midnight indigo
+  palette, with publication readiness shown in the orbit on the desk and in the editor.
 
 ## Verification
 
@@ -87,5 +91,7 @@ pnpm exec vitest run packages/web/src/design-lab/contract.test.ts
 pnpm exec vitest run packages/web/src/design-lab/view-helpers.test.ts
 pnpm exec vitest run packages/web/src/design-lab/studio.test.tsx
 pnpm exec vitest run packages/web/src/design-lab/directions/folio/folio.test.tsx
+pnpm exec vitest run packages/web/src/design-lab/directions/contact/contact.test.tsx
+pnpm exec vitest run packages/web/src/design-lab/directions/halo/halo.test.tsx
 pnpm exec playwright test tests/e2e/owner-design-lab.spec.ts tests/e2e/owner-workspace.spec.ts
 ```

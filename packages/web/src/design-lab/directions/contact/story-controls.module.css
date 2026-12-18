@@ -1,0 +1,262 @@
+.saveStatus {
+  font-size: 0.75rem;
+  color: var(--studio-muted);
+}
+
+.frameImage {
+  object-fit: cover;
+}
+
+.placeholder {
+  position: absolute;
+  inset: auto auto 0.6rem 0.6rem;
+  max-width: calc(100% - 1.2rem);
+  border-radius: 0.4rem;
+  padding: 0.25rem 0.55rem;
+  color: #242424;
+  background: #fffdf8;
+  font-size: 0.72rem;
+}
+
+.title,
+.summary {
+  display: block;
+  width: 100%;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  resize: vertical;
+}
+
+.title {
+  min-height: 2.3em;
+  font-family: var(--studio-display);
+  font-size: clamp(2.35rem, 5vw, 5.75rem);
+  font-weight: 650;
+  letter-spacing: -0.07em;
+  line-height: 1;
+}
+
+.summary {
+  margin-top: 1rem;
+  font-family: Georgia, serif;
+  font-size: clamp(1.25rem, 2.5vw, 2rem);
+  line-height: 1.25;
+}
+
+.title::placeholder,
+.summary::placeholder {
+  color: var(--studio-muted);
+}
+
+.manuscriptFigure {
+  margin-top: 2rem;
+}
+
+.manuscriptImage {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--studio-image-radius);
+  background: #dfe4ea;
+  aspect-ratio: 16 / 10;
+}
+
+.caption {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin-top: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--studio-muted);
+}
+
+.caption a,
+.readerBody a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.body {
+  min-width: 0;
+  margin-top: 2rem;
+}
+
+/* The shared widgets use app theme variables. Keep them legible on a light manuscript. */
+.body,
+.media {
+  --background: #fffdf8;
+  --card: #fffdf8;
+  --card-foreground: #18203b;
+  --foreground: #18203b;
+  --input: #596894;
+  --muted: #eff0f6;
+  --muted-foreground: #424d76;
+  --primary: #2e419e;
+  --primary-foreground: #fff;
+  --ring: #2e419e;
+  --border: #8b92ae;
+  --accent: #e4e6f4;
+  --accent-foreground: #18203b;
+
+  color: #18203b;
+  color-scheme: light;
+}
+
+.notice,
+.confirm,
+.history {
+  display: grid;
+  gap: 0.6rem;
+  padding: 0.8rem;
+  border: 1px solid var(--studio-line);
+  border-radius: 0.9rem;
+}
+
+.notice {
+  margin-bottom: 1rem;
+  font-size: 0.875rem;
+}
+
+.noticeActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.controls,
+.history > :not(summary),
+.schedule {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.controls {
+  margin-top: 1rem;
+  font-size: 0.8rem;
+}
+
+.controls button,
+.noticeActions button {
+  min-height: 2.75rem;
+  padding: 0.5rem 0.85rem;
+  border: 1px solid var(--studio-line);
+  border-radius: 999px;
+  color: inherit;
+  background: var(--studio-button);
+  font-weight: 700;
+}
+
+.controls button:hover:not(:disabled),
+.noticeActions button:hover:not(:disabled) {
+  background: var(--studio-hover);
+}
+
+.controls .primary,
+.controls .primary:hover:not(:disabled) {
+  border-color: var(--studio-primary);
+  color: var(--studio-on-primary);
+  background: var(--studio-primary);
+}
+
+.controls button:disabled,
+.noticeActions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.controls :is(input, textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  border: 1px solid var(--studio-line);
+  border-radius: 0.55rem;
+  padding: 0.35rem 0.55rem;
+  color: inherit;
+  background: var(--studio-button);
+}
+
+.schedule p {
+  color: var(--studio-muted);
+}
+
+.history summary {
+  display: list-item;
+  min-height: 1.75rem;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.history > :not(summary) {
+  margin-top: 0.5rem;
+}
+
+.history li {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.5rem 0;
+  overflow-wrap: anywhere;
+}
+
+.checklist {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1.25rem;
+  padding-left: 1.15rem;
+  list-style: disc;
+  font-size: 0.8rem;
+}
+
+.checklist strong {
+  display: block;
+  color: var(--studio-muted);
+  font-size: 0.75rem;
+}
+
+.media {
+  min-width: 0;
+  margin-top: 1rem;
+  border-radius: 1.25rem;
+  padding: 0.8rem;
+  background: #fffdf8;
+  overflow-wrap: anywhere;
+}
+
+.readerNotice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.9rem;
+  padding: 0.75rem clamp(1rem, 3vw, 2rem);
+  border-bottom: 1px solid var(--studio-line);
+  color: var(--studio-muted);
+  font-size: 0.8rem;
+}
+
+.readerNotice strong {
+  color: inherit;
+  text-transform: capitalize;
+}
+
+.readerBody {
+  --muted: var(--studio-prose-muted);
+  --border: var(--studio-line);
+  --primary: var(--studio-primary);
+
+  max-width: 42rem;
+  margin: clamp(2rem, 7vw, 6rem) auto 0;
+  font-family: Georgia, serif;
+  overflow-wrap: anywhere;
+}
+
+.readerBody > div {
+  color: inherit;
+}
+
+.readerBody :is(h2, h3, h4, h5, h6, strong, code, blockquote, figcaption, a) {
+  color: inherit;
+}
+
+.readerBody :is(pre, blockquote) {
+  border-color: var(--studio-line);
+  color: inherit;
+  background: var(--studio-prose-muted);
+}
