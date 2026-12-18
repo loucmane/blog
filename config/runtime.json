@@ -81,6 +81,8 @@
     "picomatch@>=4.0.0 <4.0.4": "4.0.4",
     "tinyglobby@0.2.17>picomatch": "4.0.4",
     "postcss-selector-parser@>=6.0.0 <7.1.6": "7.1.6",
+    "semver@>=6.0.0 <6.3.2": "6.3.2",
+    "semver@>=7.0.0 <7.8.6": "7.8.6",
     "source-map-js@>=1.0.0 <1.2.2": "1.2.2",
     "svgo@>=2.0.0 <2.8.1": "2.8.1",
     "svgo@>=3.0.0 <3.3.3": "3.3.3",
@@ -291,10 +293,10 @@
   },
   "rootScriptsSha256": "511d97fa00bf48a96b89d4218c217636905fd64889fa679cdbb7eec3215c64bd",
   "packageScriptsSha256": "59ace8ff4914ab0881d2127559ecebd68ddc28968e08e46555481b536cd8069e",
-  "dependencyDeclarationsSha256": "d514fc4ece2fe9e116c643f40b59411c4d4687a26b05c0b35441c24d5dbfc152",
-  "packageManifestSemanticsSha256": "95cb3c54f6ac689fe004fffac54f507997554b5637bb6bb023b3cab623497dfb",
-  "lockfileSha256": "d78362e192fe438d4162345a6b549e1e8a269884bf66b1c301b6dc87e4dff55b",
-  "workspaceFileSha256": "6c986f72040aa4b6885bc7e52265b0a9f2fb0cc6aa06ee3494271d770efda0e3",
+  "dependencyDeclarationsSha256": "3780e383925dfe4e332d9c981c2c6dd495c0981048532b05ef59800a94074b90",
+  "packageManifestSemanticsSha256": "2736c252c80d7214abeb86f9feecff98d71a7846008a98cd07b25bc2c02fcd3c",
+  "lockfileSha256": "13bc40eff0096c272e34c5ccbd3feb8343df2f02ea69a61952efdb17b4a0e40b",
+  "workspaceFileSha256": "9342c2534e88398ff4ecb9a6aec9b8358a35dda368794f4bbd750fad2a69cf90",
   "actions": {
     "actions/checkout": {
       "release": "v7.0.0",
