@@ -15,6 +15,11 @@ const viewports = [
   { height: 844, width: 390 },
   { height: 900, width: 1440 },
 ]
+const newDirections = [
+  { id: 'contact', name: 'Contact' },
+  { id: 'halo', name: 'Halo' },
+] as const
+const folio = { id: 'folio', name: 'Folio' } as const
 
 async function authenticate(context: BrowserContext) {
   const response = await context.request.post('/api/owner/fixture-session', {
@@ -71,15 +76,19 @@ function documentText(node: SavedNode): string {
   return (node.text ?? '') + (node.content ?? []).map(documentText).join('')
 }
 
-/** Starts a story in Folio and waits until its first save has opened it at its own lab URL. */
-async function createFolioStory(page: Page, title: string) {
+/** Starts a story and waits until its first save has opened it at its own lab URL. */
+async function createLabStory(
+  page: Page,
+  title: string,
+  direction: (typeof newDirections)[number] | typeof folio = folio,
+) {
   await page.goto('/owner/design-lab')
   await page
-    .locator('[data-design-lab-direction-card="folio"]')
-    .getByRole('link', { name: 'Write a new story in Folio' })
+    .locator(`[data-design-lab-direction-card="${direction.id}"]`)
+    .getByRole('link', { name: `Write a new story in ${direction.name}` })
     .click()
-  await expect(page).toHaveURL('/owner/design-lab/folio/stories/new')
-  await expect(page.locator('[data-design-lab-direction="folio"]')).toBeVisible()
+  await expect(page).toHaveURL(`/owner/design-lab/${direction.id}/stories/new`)
+  await expect(page.locator(`[data-design-lab-direction="${direction.id}"]`)).toBeVisible()
 
   const created = page.waitForResponse(
     (response) =>
@@ -92,9 +101,13 @@ async function createFolioStory(page: Page, title: string) {
     .fill('A plain-language summary that prepares readers for this complete story.')
   await page
     .getByRole('textbox', { name: 'Story body' })
-    .fill('This story was written in the Folio direction and saved through the shared editor.')
+    .fill(
+      `This story was written in the ${direction.name} direction and saved through the shared editor.`,
+    )
   expect((await created).status()).toBe(200)
-  await expect(page).toHaveURL(/\/owner\/design-lab\/folio\/stories\/article-[^/]+$/)
+  await expect(page).toHaveURL(
+    new RegExp(`/owner/design-lab/${direction.id}/stories/article-[^/]+$`),
+  )
   await expect(page.getByRole('textbox', { name: 'Story title' })).toHaveValue(title)
   const articleId = new URL(page.url()).pathname.split('/').at(-1)
   if (!articleId) throw new Error('The saved story URL did not contain an article ID.')
@@ -150,7 +163,7 @@ test('runs the owner workflow in Folio: create, autosave, reload, preview, publi
   test.setTimeout(90_000)
   await authenticate(context)
   const title = uniqueTitle('Folio workflow', testInfo)
-  const articleId = await createFolioStory(page, title)
+  const articleId = await createLabStory(page, title)
 
   const summary = 'An autosaved summary written in Folio after the story was created.'
   const autosaved = page.waitForResponse(
@@ -197,7 +210,7 @@ test('keeps unsaved text when switching to the current workspace, with no second
 }, testInfo) => {
   test.setTimeout(60_000)
   await authenticate(context)
-  const articleId = await createFolioStory(page, uniqueTitle('Switching', testInfo))
+  const articleId = await createLabStory(page, uniqueTitle('Switching', testInfo))
   const saves: Request[] = []
   page.on('request', (request) => {
     if (isStorySave(request, articleId)) saves.push(request)
@@ -227,6 +240,119 @@ test('keeps unsaved text when switching to the current workspace, with no second
   await page.reload()
   await expect(page.locator('[data-design-lab-direction="current-workspace"]')).toBeVisible()
   await expect(page.getByLabel('Short summary')).toHaveValue(summary)
+  await expect(storyBody(page)).toHaveText(body)
+  expect(saves).toHaveLength(1)
+})
+
+for (const direction of newDirections) {
+  test(`creates, autosaves, and reloads a draft in ${direction.name}`, async ({
+    context,
+    page,
+  }, testInfo) => {
+    await authenticate(context)
+    const title = uniqueTitle(`${direction.name} workflow`, testInfo)
+    const articleId = await createLabStory(page, title, direction)
+    const summary = `A new summary autosaved in ${direction.name}.`
+    const body = `This body was edited in ${direction.name} after the first save.`
+    const saved = page.waitForResponse(
+      (response) => isStorySave(response.request(), articleId) && response.status() === 200,
+    )
+    await page.getByRole('textbox', { name: 'Short summary' }).fill(summary)
+    await storyBody(page).fill(body)
+    await saved
+    await expect(saveStatus(page)).toHaveText(/^Saved/)
+
+    await page.reload()
+    await expect(page.locator(`[data-design-lab-direction="${direction.id}"]`)).toBeVisible()
+    await expect(page.getByRole('textbox', { name: 'Story title' })).toHaveValue(title)
+    await expect(page.getByRole('textbox', { name: 'Short summary' })).toHaveValue(summary)
+    await expect(storyBody(page)).toHaveText(body)
+  })
+
+  test(`keeps ${direction.name} accessible at 390 and 1440 pixels`, async ({
+    context,
+    page,
+  }, testInfo) => {
+    test.setTimeout(120_000)
+    await authenticate(context)
+    if (direction.id === 'halo') await page.emulateMedia({ reducedMotion: 'reduce' })
+    const articleId = await createLabStory(
+      page,
+      uniqueTitle(`${direction.name} accessibility`, testInfo),
+      direction,
+    )
+    const stage = page.locator(`[data-design-lab-direction="${direction.id}"]`)
+
+    for (const viewport of viewports) {
+      await page.setViewportSize(viewport)
+      await page.goto(`/owner/design-lab/${direction.id}/stories/${articleId}`)
+      await expect(storyBody(page)).toBeVisible()
+      for (const view of ['Write', 'Desk', 'Reader']) {
+        const label = `${direction.name} ${view} at ${viewport.width}px`
+        await labBar(page).getByRole('button', { exact: true, name: view }).click()
+        await expect(stage, label).toHaveAttribute('data-design-lab-view', view.toLowerCase())
+        expect(await fitsViewport(page), label).toBe(true)
+        expect(await seriousAccessibilityViolations(page), label).toEqual([])
+        if (direction.id === 'halo') {
+          expect(
+            await stage.evaluate((element) => element.getAnimations({ subtree: true }).length),
+            label,
+          ).toBe(0)
+        }
+      }
+    }
+  })
+}
+
+test('carries the unsaved summary and body from Folio through Contact to Halo with one PATCH', async ({
+  context,
+  page,
+}, testInfo) => {
+  test.setTimeout(60_000)
+  await page.clock.install()
+  await authenticate(context)
+  const articleId = await createLabStory(page, uniqueTitle('Three directions', testInfo))
+  const saves: Request[] = []
+  page.on('request', (request) => {
+    if (isStorySave(request, articleId)) saves.push(request)
+  })
+
+  // Hold the autosave timer while exercising both direction changes.
+  await page.clock.pauseAt(new Date(Date.now() + 10_000))
+  const summary = 'A summary written in Folio and carried through Contact to Halo.'
+  const body = 'A body written in Folio and carried through Contact to Halo.'
+  await page.getByRole('textbox', { name: 'Short summary' }).fill(summary)
+  await storyBody(page).fill(body)
+  for (const direction of newDirections) {
+    // Dispatch by accessible name while the browser's animation frame clock is paused.
+    await labBar(page)
+      .getByRole('link', { exact: true, name: direction.name })
+      .dispatchEvent('click')
+    await page.clock.runFor(100)
+    await expect(page).toHaveURL(`/owner/design-lab/${direction.id}/stories/${articleId}`)
+    await expect(page.locator(`[data-design-lab-direction="${direction.id}"]`)).toBeVisible()
+    await expect(page.getByRole('textbox', { name: 'Short summary' })).toHaveValue(summary)
+    await expect(storyBody(page)).toHaveText(body)
+    expect(saves).toHaveLength(0)
+  }
+
+  const autosaved = page.waitForResponse(
+    (response) => isStorySave(response.request(), articleId) && response.status() === 200,
+  )
+  await page.clock.runFor(1_500)
+  await autosaved
+  await expect(saveStatus(page)).toHaveText(/^Saved/)
+  await page.clock.runFor(3_000)
+  expect(saves).toHaveLength(1)
+  const saved = saves[0]!.postDataJSON() as { readonly dek: unknown; readonly document: SavedNode }
+  expect(saved.dek).toBe(summary)
+  expect(saved.document).toMatchObject({ type: 'doc' })
+  expect(documentText(saved.document)).toBe(body)
+
+  await page.clock.resume()
+  await page.reload()
+  await expect(page.locator('[data-design-lab-direction="halo"]')).toBeVisible()
+  await expect(page.getByRole('textbox', { name: 'Short summary' })).toHaveValue(summary)
   await expect(storyBody(page)).toHaveText(body)
   expect(saves).toHaveLength(1)
 })
@@ -287,7 +413,7 @@ test('keeps the lab, Folio, and the current workspace free of serious axe violat
 }, testInfo) => {
   test.setTimeout(120_000)
   await authenticate(context)
-  const articleId = await createFolioStory(page, uniqueTitle('Accessible', testInfo))
+  const articleId = await createLabStory(page, uniqueTitle('Accessible', testInfo))
 
   for (const viewport of viewports) {
     await page.setViewportSize(viewport)

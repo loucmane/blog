@@ -1,0 +1,342 @@
+.contact,
+.reader {
+  --studio-display: 'Arial Narrow', 'Helvetica Neue', Arial, sans-serif;
+  --studio-muted: #63474a;
+  --studio-line: #896569;
+  --studio-button: #fff6f5;
+  --studio-hover: #f3dfe1;
+  --studio-primary: #681b28;
+  --studio-on-primary: #fff;
+  --studio-prose-muted: #ecd6d7;
+  --studio-image-radius: 0.55rem;
+
+  min-height: calc(100vh - 4.75rem);
+  border-radius: 1.5rem;
+  color: #17191a;
+  color-scheme: light;
+  background: #d6d9da;
+  font-family: system-ui, sans-serif;
+}
+
+.reader {
+  padding-bottom: 4rem;
+  background: #f4e9e8;
+}
+
+.contact :is(a, button, input, select, summary, textarea, [contenteditable]):focus-visible,
+.reader :is(a, button):focus-visible {
+  outline: 2px solid #681b28;
+  outline-offset: 3px;
+}
+
+.header,
+.editorHeader {
+  display: flex;
+  min-height: 5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.75rem clamp(1rem, 3vw, 2rem);
+  border-bottom: 1px solid rgb(23 25 26 / 20%);
+}
+
+.headerStory {
+  min-width: 0;
+  flex: 1 1 10rem;
+}
+
+.headerStory strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.brand {
+  font: 700 1.35rem / 1 var(--studio-display);
+  letter-spacing: -0.07em;
+  text-transform: uppercase;
+}
+
+.mono {
+  font:
+    650 0.7rem / 1.45 ui-monospace,
+    monospace;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.pill,
+.primary {
+  display: inline-flex;
+  min-height: 2.75rem;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0.55rem 1rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.primary {
+  border-color: #681b28;
+  color: white;
+  background: #681b28;
+}
+
+.primary:hover {
+  background: #511622;
+}
+
+.pill:hover {
+  background: #fff6f5;
+}
+
+.desk {
+  padding: clamp(1rem, 3vw, 2rem);
+}
+
+.intro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 1.5rem;
+}
+
+.display {
+  font: 650 clamp(2.85rem, 9vw, 8rem) / 0.86 var(--studio-display);
+  letter-spacing: -0.075em;
+  overflow-wrap: anywhere;
+}
+
+.display em {
+  font-weight: 400;
+}
+
+.collage {
+  position: relative;
+  display: grid;
+  min-height: clamp(27rem, 46vw, 40rem);
+  grid-template-columns: minmax(0, 0.5fr) minmax(0, 1fr);
+  gap: 0.65rem;
+  margin-top: 2rem;
+  overflow: hidden;
+  border-radius: 1.75rem;
+  padding: 0.65rem;
+  background: #c6c9ca;
+}
+
+.leftFrame,
+.deskImage,
+.rightFrame,
+.readerImage,
+.readerSideImage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 0.8rem;
+  background: #bfc6c9;
+}
+
+.leftFrame,
+.readerSideImage {
+  filter: grayscale(1);
+}
+
+.rightFrame {
+  display: none;
+  filter: saturate(0.5);
+}
+
+.deskImage {
+  align-self: stretch;
+}
+
+.storyCard {
+  position: absolute;
+  right: clamp(0.75rem, 2.5vw, 1.75rem);
+  bottom: clamp(0.75rem, 2.5vw, 1.75rem);
+  width: min(27rem, calc(100% - 1.5rem));
+  border-radius: 1.35rem;
+  padding: clamp(1rem, 3vw, 1.75rem);
+  background: #f7e8e7;
+  box-shadow: 0 16px 55px rgb(23 25 26 / 22%);
+}
+
+.storyCard h3 {
+  display: -webkit-box;
+  margin: 0.8rem 0;
+  overflow: hidden;
+  font: 650 clamp(1.75rem, 4vw, 3rem) / 0.95 var(--studio-display);
+  letter-spacing: -0.06em;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.storyCard :is(button, a) {
+  margin-top: 0.9rem;
+}
+
+.collage .deskImage > span {
+  inset: 0.6rem auto auto 0.6rem;
+}
+
+.editorGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  padding: clamp(0.75rem, 2.2vw, 2rem);
+}
+
+.paper {
+  min-width: 0;
+  border-radius: 1.5rem;
+  padding: clamp(1.15rem, 4vw, 4.5rem);
+  background: #fffdf8;
+  box-shadow: 0 22px 65px rgb(23 25 26 / 14%);
+}
+
+.paper > p {
+  margin-bottom: 1.5rem;
+}
+
+.sheet {
+  min-width: 0;
+  padding: 0.5rem 0;
+}
+
+.sheet > p {
+  margin-top: 0.65rem;
+  color: #4a3e41;
+  font-size: 0.8rem;
+}
+
+.frames {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr));
+  gap: 0.65rem;
+  margin-top: 0.75rem;
+  list-style: none;
+}
+
+.frame {
+  position: relative;
+  overflow: hidden;
+  border-radius: 0.65rem;
+  background: #c6c9ca;
+}
+
+.thumbnail {
+  position: relative;
+  aspect-ratio: 4 / 5;
+}
+
+.frame figcaption {
+  position: absolute;
+  bottom: 0.4rem;
+  left: 0.4rem;
+  border-radius: 999px;
+  padding: 0.2rem 0.45rem;
+  background: #fffdf8;
+  font-size: 0.66rem;
+}
+
+.side {
+  min-width: 0;
+}
+
+.proof {
+  border-radius: 1.5rem;
+  padding: clamp(1rem, 2vw, 1.5rem);
+  background: #f5dedd;
+}
+
+.proof h2 {
+  margin-top: 1.3rem;
+  font: 650 clamp(1.9rem, 3vw, 2.75rem) / 0.95 var(--studio-display);
+  letter-spacing: -0.05em;
+}
+
+.proof h2 + p {
+  margin-top: 0.75rem;
+  color: var(--studio-muted);
+  font-size: 0.875rem;
+}
+
+.readerArticle {
+  max-width: 80rem;
+  margin-inline: auto;
+  padding: clamp(1rem, 4vw, 3.5rem);
+}
+
+.readerHead {
+  display: grid;
+  align-items: end;
+  gap: 1.5rem;
+}
+
+.readerHead h2 {
+  margin-top: 1rem;
+}
+
+.readerHead > p {
+  color: var(--studio-muted);
+  font:
+    clamp(1.2rem, 2.25vw, 2rem) / 1.25 Georgia,
+    serif;
+  overflow-wrap: anywhere;
+}
+
+.readerFigure {
+  display: grid;
+  gap: 0.65rem;
+  margin-top: clamp(1.5rem, 5vw, 3.5rem);
+}
+
+.readerImage,
+.readerSideImage {
+  min-height: clamp(16rem, 43vw, 36rem);
+}
+
+.readerSideImage {
+  display: none;
+}
+
+.readerFigure figcaption {
+  grid-column: 1 / -1;
+  color: var(--studio-muted);
+  font-size: 0.8rem;
+}
+
+@media (min-width: 64rem) {
+  .collage {
+    grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.35fr) minmax(0, 0.9fr);
+  }
+
+  .rightFrame,
+  .readerSideImage {
+    display: block;
+  }
+
+  .editorGrid {
+    grid-template-columns: minmax(0, 8rem) minmax(0, 1fr) minmax(0, 18rem);
+  }
+
+  .sheet {
+    grid-row: 1;
+    grid-column: 1;
+  }
+
+  .paper {
+    grid-column: 2;
+  }
+
+  .readerHead,
+  .readerFigure {
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.65fr);
+  }
+}
