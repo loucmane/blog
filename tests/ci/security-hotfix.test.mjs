@@ -394,9 +394,10 @@ test('security-patched direct and transitive versions remain pinned', () => {
   assert.equal(rootPackage.devDependencies.vitest, '4.1.12')
   assert.equal(webPackage.dependencies.next, '16.4.5')
   // Advisories published 2026-10-29 (blog-b7rn): better-auth and its adapters, and zod.
-  assert.equal(webPackage.dependencies['better-auth'], '1.7.14')
-  assert.equal(webPackage.dependencies['@better-auth/passkey'], '1.7.14')
-  assert.equal(webPackage.dependencies['@better-auth/drizzle-adapter'], '1.7.14')
+  // better-auth is patched for GHSA-q747-mqgr-4gh7 from 1.7.16 (blog-ijai); all three move together.
+  assert.equal(webPackage.dependencies['better-auth'], '1.7.16')
+  assert.equal(webPackage.dependencies['@better-auth/passkey'], '1.7.16')
+  assert.equal(webPackage.dependencies['@better-auth/drizzle-adapter'], '1.7.16')
   assert.equal(webPackage.dependencies.zod, '4.6.6')
   assert.equal(webPackage.dependencies.sharp, '0.35.5')
   assert.equal(webPackage.devDependencies.postcss, '8.5.23')
@@ -414,10 +415,12 @@ test('security-patched direct and transitive versions remain pinned', () => {
   assert.match(workspace, /'nanoid@>=3\.0\.0 <3\.3\.18': 3\.3\.18/)
   assert.match(workspace, /'next@16\.4\.5>postcss': 8\.5\.23/)
   assert.match(workspace, /'next@16\.4\.5>sharp': 0\.35\.5/)
+  // GHSA-wp8c-jm64-5g84 is patched from 8.1.1; the only copy (8.0.1) is under jsdom, for tests.
+  assert.deepEqual(workspace.match(/^ {2}'parse5@.+$/gm), ["  'parse5@>=8.0.0 <8.1.1': 8.1.1"])
   // GHSA-rj75-hqrm-r3gf has no patched 6.x release, so the only copy (6.0.10, under
-  // @tailwindcss/typography) moves across the major line to 7.1.6.
+  // @tailwindcss/typography) moves across the major line, to 7.1.8 for GHSA-67xj-gfww-g738.
   assert.deepEqual(workspace.match(/^ {2}'postcss-selector-parser@.+$/gm), [
-    "  'postcss-selector-parser@>=6.0.0 <7.1.6': 7.1.6",
+    "  'postcss-selector-parser@>=6.0.0 <7.1.8': 7.1.8",
   ])
   assert.deepEqual(workspace.match(/^ {2}'source-map-js@.+$/gm), [
     "  'source-map-js@>=1.0.0 <1.2.2': 1.2.2",
