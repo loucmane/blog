@@ -10,7 +10,7 @@ bead: blog-ijai
 Three npm advisories fail CI's dependency policy on every PR. This lane makes the version and override edits, and reads what better-auth 1.7.16 changes for owner sign-in. It started at `4f1ce94`. Nothing is committed.
 
 - **State:** the edits are done. The dependency policy and the runtime contract cannot pass until the coordinator regenerates the lockfile and refreshes the digests (step 6).
-- **Auth result:** I expect no change for the owner. Two of the four behavior changes reach code the blog runs, the passkey session check and the `hooks.before` fix, and neither should be visible.
+- **Auth result:** I expect no change for the owner. (The reviews found one small change; see "Reviews" at the end.) Two of the four behavior changes reach code the blog runs, the passkey session check and the `hooks.before` fix, and neither should be visible.
 - **Main risk:** no automated test signs in through the real library with our plugins. The browser suite uses fixture sessions, so it stays green even if sign-in breaks. Do the manual sign-in check under step 7 before merging.
 
 I had the release-note summary from the brief, not the 1.7.15 or 1.7.16 source. Results marked "1.7.14" were measured on the installed version, with our real `ownerAuthOptions` in production mode and an in-memory store. Those probe files are not in the repository.
@@ -129,12 +129,30 @@ Playwright assertions to watch:
 
 | Run                                                                                  | Result                                                      |
 | ------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
-| Main (1.7.14)                                                                        | 28 of 28                                                    |
-| This branch (1.7.16)                                                                 | 28 of 28, with the same status and error code at every step |
-| Upgrade in place: setup and passkey on 1.7.14, then this branch on the same database | 30 of 30; the old session, password and passkey still work  |
+| Main (1.7.14)                                                                        | 34 of 34                                                    |
+| This branch (1.7.16)                                                                 | 34 of 34, with the same status and error code at every step |
+| Upgrade in place: setup and passkey on 1.7.14, then this branch on the same database | 36 of 36; the old session, password and passkey still work  |
 
 It covers owner setup, password and passkey sign-in, adding a passkey, sign-out with the old cookie replayed, a deleted session, a 25-hour-old session (403 `SESSION_NOT_FRESH`), our own origin accepted, five foreign or look-alike origins refused, a foreign reset redirect refused, the whole recovery link including single use and session revocation, and sign-up staying closed. That answers gaps A, B1, C, D, E, G and part of H once, by hand. blog-zfei makes it permanent.
 
 **Built CSS.** Identical bytes on main and on this branch, including all 126 `.prose` rules.
 
 **Still open:** `BETTER_AUTH_TRUSTED_ORIGINS` must not be set on the host when the site is deployed. The passkey message for an old sign-in is blog-f1gc.
+
+The first run had 28 and 30 checks. After the first review the script was tightened (it now requires a 200 from `get-session` and exact codes) and gained session renewal after 12 hours, saving a passkey with an old and with a revoked session, and the sign-in rate limit. All of B1, B2 and H are now covered by hand.
+
+**Host gates on `1424398`** (Node 24.18.0): frozen install, security tests, dependency policy (0 advisories), typecheck, lint, format, runtime contract with its test, quality contract, unit 3275 of 3275, PostgreSQL integration 145 of 145, build, and browser 94 of 94.
+
+## Reviews
+
+Two independent reviews of `1424398`, neither by the author: Opus 5.6 in its own lane (blog-8qaz, 372 steps run on each version) and Mythos 5.2 reading both library versions. Both say PASS. Each finding and its answer:
+
+| Finding                                                                                                                                                     | Answer                                                                                                                                                                                                   |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reproduced: when "Add a passkey" is refused because the sign-in is over 24 hours old, 1.7.16 extends the session row but no longer sends the renewed cookie | Accepted. At worst the owner is asked to sign in again up to 14 days earlier than before, which works at once. Nothing is loosened. It needs that click to be the first request after renewal falls due. |
+| Reproduced: a passkey registration that fails verification returns 400, was 500                                                                             | Accepted. Same code and message, nothing stored.                                                                                                                                                         |
+| Reproduced: auth routes accept only the exact `application/json` content type                                                                               | Accepted. Every request from our interface sends it.                                                                                                                                                     |
+| The parse5 override starts at 8.0.0, the advisory at 7.0.0                                                                                                  | Accepted. No 7.x copy exists, an override should not pull 7.x across a major, and the audit gate would fail visibly if one appeared.                                                                     |
+| Digests and gate results were not recorded here                                                                                                             | Fixed above. The Opus review also matched all five digests to the committed bytes.                                                                                                                       |
+
+Older weaknesses the Opus review found, on both versions, now filed: a shared sign-in limit when the client address is missing (blog-0046.14, before deployment), sign-out that reports success when the delete fails (blog-hmwv), the sign-in button that stays disabled after a network drop (blog-tjq7), and the cookie that is not renewed by page loads (blog-u7s4).
